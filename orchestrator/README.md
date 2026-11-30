@@ -121,6 +121,43 @@ registry = AgentRegistry(defaults=logos_default_agents())   # 기본 먼저, DB 
 바이트 동일), `tests/test_orchestrator_characterization.py`(이벤트 흐름), 그리고
 실제 LLM 분포 비교 `python scripts/plan_regression.py compare`.
 
+### 에이전트 목록을 줄여 봤다 — 기본은 그대로 전체 형태 (2026-11-17)
+
+프롬프트 33,416자 중 에이전트 목록이 20,870자다. 줄이면 계획이 덜 흔들릴 것이라 보고 쟀다.
+`QueryPlanner.COMPACT_AGENT_LISTING`(기본 `False`) · `AgentRegistry.build_prompt_context(compact=True)`.
+
+| 조건 (35 시나리오 × 8회, 번갈아 실행) | 목록 크기 | 정답 기준 통과 |
+|---|---|---|
+| 전체 형태 (운영) | 20,870자 | 264 · 266 / 280 (두 번) |
+| 줄임 — id 와 같은 이름·기본 입출력 줄만 뺌 | 18,270자 | 264 / 280 |
+| 줄임 — 태그도 뺌 (채택 안 함, 코드에 없음) | 14,484자 | 267 / 280 |
+
+**총점은 구분되지 않고, 실패하는 시나리오만 바뀐다.**
+
+| 시나리오 (8회 중 통과) | 전체 | 이름·입출력만 뺌 | 태그도 뺌 |
+|---|---|---|---|
+| X2 날씨 비교 → 마지막 단계가 `analysis_agent` 가 아님 | 8 · 7 | 4 | 1 |
+| D4 맛집 지도 + 길찾기 → PPT | 2 · 2 | 0 | 7 |
+| B3 검색 → 메일 본문 정리 (`mail_desktop_agent` 금지) | 1 · 2 | 7 | 5 |
+| C5 시가총액 검색 | 8 · 8 | 8 | 6 |
+
+- 정보가 하나도 없는 줄(id 와 같은 이름, 전부 같은 `query → text`)만 빼도 계획이 움직였다.
+- X2 의 기준은 원래 'weather_agent 가 있으면 통과'였다. `analysis_agent` 는 숫자 분석용이라 날씨 두 건을
+  받으면 "분석할 숫자 데이터가 없습니다"로 실패한다(실서비스 4회 확인) → `scenarios.json` X2 에
+  `forbid: [analysis_agent]` 를 넣었다. 위 표는 그 기준이다.
+- ⚠️ **하네스는 이 시나리오에서 운영을 대표하지 못한다.** 하네스(선택기 끔, 스냅샷 레지스트리)의 전체 형태는
+  X2 를 15/16 `llm_search_agent` 로 보내는데, 실서비스(선택기 켬, DB 레지스트리)는 전체 형태에서도 3/3
+  `analysis_agent` 로 보내 실패한다. 처음엔 이 실패를 태그 제거 탓으로 읽었다가, 되돌린 뒤에도 같아서 고쳐 적는다.
+  **운영에서 '두 도시 날씨 비교'는 지금 실패한다** — 목록 형태와 무관한 기존 결함이다(미수정).
+- 그래서 켜지 않았다. 같은 날 다른 손잡이 둘도 쟀고 결과가 같았다 — `analysis_agent` 설명에 배제 문구 한 줄
+  (X2 는 8/8, 대신 "지금 몇 시야?" 가 8회 모두 `weather_agent` 로 · 총점 251/280), 선택기 힌트 켬/끔(264/266).
+  **지금 플래너에는 전체를 낫게 하는 손잡이가 없다.** 날씨 비교는 라우팅이 아니라 `analysis_agent` 가 앞 단계 자료를
+  읽고 답하게 해서 고쳤다(루트 `CLAUDE.md` "두 도시 날씨 비교 결함" 절).
+
+황금 기록(`tests/fixtures/planner_golden.json`)은 전체 형태로 다시 떴다 — 2026-11-11 에 레지스트리
+스냅샷을 바꾸고(`c860a99`) 다시 뜨지 않아 그날부터 빨갰다. 기준선(`baseline.json`)은 그대로다.
+`build_prompt_context(compact=)` 를 모르는 레지스트리에는 전체 형태로 요청한다.
+
 ## 스트리밍 이벤트
 
 ### 이벤트 타입
@@ -399,3 +436,32 @@ Schema incompatibility: agent_a outputs 'X' but agent_b expects 'Y'
 - [WORKFLOW_ORCHESTRATOR_DESIGN.md](./WORKFLOW_ORCHESTRATOR_DESIGN.md) - 설계 문서
 - [ontology/CLAUDE.md](../CLAUDE.md) - 온톨로지 시스템 가이드라인
 - [CLAUDE.md](../../CLAUDE.md) - 프로젝트 메인 가이드라인
+
+## 적합 관문 (2026-11-17)
+
+배제 관문은 마커가 있는 에이전트만, 계획 비평은 에이전트가 둘 이상일 때만 본다. 에이전트 하나짜리 계획에는
+`_apply_fit_gate` 가 붙는다 — 전문 에이전트 하나가 골라졌을 때 그 설명으로 요청을 맡을 수 있는지 1회 판정하고,
+'불가'면 그 에이전트를 빼고 1회 재계획, 그래도 안 맞으면 gap. 범용 에이전트(`QueryPlanner.FIT_GATE_EXEMPT`)와 gap 계획은 건너뛴다.
+본체는 `logosai.orchestration.planner.enforce_fit_gate`, 끄기 `LOGOS_PLAN_FIT_GATE=false`.
+측정: 판정 정확도 맞는 짝 72/72 · 다른 짝 42/48, 시나리오 점수 259 → 261 / 280 (회귀 0).
+
+## 계획 보정 · gap 을 범용 에이전트에 먼저 묻기 · 비용 보고 (2026-11-18~19)
+
+- **계획 보정** — `_build_execution_plan` 이 검증 전에 `repair_stage_dependencies` 를 거친다. 같은 단계의 형제를 참조하는 에이전트는 다음 단계로 내리고,
+  계획에 없는 출력 참조는 다른 참조가 남을 때만 지운다. "150달러를 원화로 바꾸고 그 10%" 가 검증기 거절 → 대체 답변으로 끝나던 원인이다.
+- **배제 관문의 재계획 조건** — 계획이 빌 때뿐 아니라, 남은 단계가 뺀 에이전트의 출력을 가리킬 때도 재계획한다(`orphaned_by_removal`).
+- **gap 흡수** — gap 이 선언되면 새 에이전트를 만드는 길로 가기 전에 `GAP_ABSORB_AGENTS`(`calculator_agent`·`llm_search_agent`)에 한 번 묻는다(`_apply_gap_absorption`).
+  후보 이름과 정확히 같은 답이면 그 에이전트 하나짜리 계획이 되고 gap 은 걷힌다. 명시적 생성 요청, `required_resources` 가 있는 gap, `rejected_agents` 는 묻지 않는다.
+  끄기 `LOGOS_PLAN_GAP_ABSORB=false`. Pulse span `plan.gap_check`(`outcome` = absorbed · kept · failed).
+- **비용 보고** — `_call_llm` 은 Gemini 클라이언트를 직접 부르므로 `report_planner_usage` 로 토큰 수를 보고한다(전에는 계획 호출이 비용 집계에 없었다).
+- **하네스** — 검증기가 거절한 계획은 `error:PlanValidationError` 로 적는다(gap 계획 제외). `expect.order`, 시나리오 X8. 측정마다
+  `ontology/logs/plan_regression_usage.jsonl` 에 호출·토큰 한 줄. 실행은 저장소 루트에서 `PYTHONPATH=. python ontology/scripts/plan_regression.py …`.
+  ⚠️ `registry_snapshot.json`(11-11)은 운영 계획 목록과 어긋나 있다 — 다시 뜰 때는 logos_api 의 계획 목록(`GET /api/v1/agents/`)에서. ACP `list_agents` 는 draft 를 포함한다.
+
+수치와 경위는 루트 `CLAUDE.md` 의 "거절된 계획이 대체 답변으로 나가 성공으로 적혔다" · "좁은 자동 생성 에이전트를 빼면" 절.
+
+## 선택기 힌트는 기본 끔 (2026-11-17)
+
+`QueryPlanner.USE_HYBRID_SELECTOR` 는 `selector_hint_enabled()` 에서 온다 — `LOGOS_PLANNER_SELECTOR_HINT=true` 일 때만 켜진다.
+켠 것과 끈 것의 계획 점수가 같고(264 vs 266 / 280, 139 vs 140 / 152) 실패하는 시나리오만 옮긴다. 학습 선택기 자체는 고쳐서
+다시 학습했다(`ml/intelligent_selector.py` — 못 읽은 정책을 덮어쓰지 않는다, 차원이 다른 경험은 빼고 학습). 하네스의 `--with-selector` 는 그대로 동작한다.

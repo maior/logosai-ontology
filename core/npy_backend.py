@@ -179,4 +179,8 @@ class NpyBackend(SemanticIndex):
             self.remove(node_id)
         if stale:
             logger.info(f"🔎 Vector cache: dropped {len(stale)} stale node(s)")
+        if added or stale:
+            # 바뀐 게 있을 때만 내린다 — 운영 경로에서 save_to_disk 를 부르는 곳이 없어 재기동마다 전부 다시
+            # 임베딩했다(2026-11-25, logosworks 5,000여 노드 · CPU 600%). 바뀐 게 없으면 다시 쓰지 않는다.
+            self.save_to_disk()
         return added

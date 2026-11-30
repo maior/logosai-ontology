@@ -128,3 +128,131 @@ async def test_existing_responses_are_preserved(app_and_service):
     async with await _client(app) as c:
         r = await c.get("/api/v1/ontology/graphs/ghost/stats")
     assert r.status_code == 404
+
+
+# ── 그래프 읽기 차선 (2026-10-30) ────────────────────────────────────────
+#   실측: 검색(/retrieve) 한 번이 6~25초(임베딩 모델이 스왑으로 밀려나 매번 다시 읽힌다).
+#   읽기 스레드가 1개라 그동안 LogosWorks 포털의 /data 읽기가 줄을 서 '불러오는 중' 30초가 났다.
+#   모델을 안 쓰는 그래프 읽기(/data)만 별도 스레드로 — 모델은 여전히 한 스레드에서만 돈다.
+#   처음 적재(잠금 없는 hydrate)는 경쟁하지 않게, 이미 올라온 네임스페이스만 빠른 차선으로 보낸다.
+
+class ModelAndGraphService:
+    def __init__(self):
+        self.spans = []
+
+    def retrieve(self, namespace, query, top_k=5, source=None):
+        start = time.monotonic()
+        time.sleep(1.0)                                   # 모델을 쓰는 무거운 읽기
+        self.spans.append(("retrieve", threading.current_thread().name, start, time.monotonic()))
+        return {"hits": []}
+
+    def get_graph_data(self, namespace, limit=300, include_attrs=False, offset=0, node_types=None):
+        start = time.monotonic()
+        time.sleep(0.05)
+        self.spans.append(("data", threading.current_thread().name, start, time.monotonic()))
+        return {"namespace": namespace, "nodes": [], "links": []}
+
+    def get_graph_edges(self, namespace, predicate=None, source_type=None, target_type=None):
+        start = time.monotonic()
+        time.sleep(0.05)
+        self.spans.append(("edges", threading.current_thread().name, start, time.monotonic()))
+        return {"namespace": namespace, "predicate": predicate, "total": 0, "edges": []}
+
+    def list_edges(self, namespace, predicate=None, source_type=None, target_type=None):
+        return self.get_graph_edges(namespace, predicate, source_type, target_type)
+
+
+@pytest.fixture
+def lanes(monkeypatch):
+    service = ModelAndGraphService()
+    app = FastAPI()
+    app.include_router(router_module.router, prefix="/api/v1/ontology")
+    app.dependency_overrides[router_module.get_ontology_service] = lambda: service
+    loaded = {"ns"}
+    monkeypatch.setattr(router_module, "_namespace_loaded", lambda ns: ns in loaded)
+    return app, service
+
+
+async def _data_while_retrieving(app, ns):
+    async with await _client(app) as c:
+        t0 = time.monotonic()
+        slow = asyncio.create_task(c.get(f"/api/v1/ontology/graphs/{ns}/retrieve", params={"query": "q"}))
+        await asyncio.sleep(0.1)
+        r = await c.get(f"/api/v1/ontology/graphs/{ns}/data", params={"attrs": "true"})
+        took = time.monotonic() - t0
+        assert (await slow).status_code == 200
+    assert r.status_code == 200
+    return took
+
+
+async def test_graph_read_does_not_wait_behind_a_model_read(lanes):
+    app, service = lanes
+    took = await _data_while_retrieving(app, "ns")
+    assert took < 0.6, f"/data 가 검색(1s) 뒤에 줄을 섰다 — {took:.2f}s"
+    names = {kind: th for kind, th, *_ in service.spans}
+    assert names["data"] != names["retrieve"]                 # 다른 스레드
+    assert threading.main_thread().name not in names.values()  # 둘 다 루프 밖
+
+
+async def test_unloaded_namespace_keeps_the_single_read_lane(lanes):
+    """대조군 — 아직 안 올라온 네임스페이스의 첫 읽기는 잠금 없는 적재라 기존 한 줄 차선에 남는다."""
+    app, service = lanes
+    took = await _data_while_retrieving(app, "cold")
+    assert took >= 0.9, f"적재 전 읽기가 빠른 차선으로 샜다 — {took:.2f}s"
+
+
+async def test_model_reads_stay_on_one_thread(lanes):
+    """모델은 여전히 한 스레드에서만 — 검색 둘은 겹치지 않는다."""
+    app, service = lanes
+    async with await _client(app) as c:
+        await asyncio.gather(c.get("/api/v1/ontology/graphs/ns/retrieve", params={"query": "a"}),
+                             c.get("/api/v1/ontology/graphs/ns/retrieve", params={"query": "b"}))
+    (_, t1, s1, e1), (_, t2, s2, e2) = sorted([s for s in service.spans if s[0] == "retrieve"], key=lambda x: x[2])
+    assert t1 == t2 and s2 >= e1 - 0.01
+
+
+def test_only_model_free_graph_reads_use_the_graph_lane():
+    """배선 — 빠른 차선에 들어가는 서비스 함수는 허용 목록뿐. 모델을 쓰는 함수가 섞이면 모델이 두 스레드에서 돈다."""
+    tree = ast.parse(ROUTER.read_text(encoding="utf-8"))
+    used = {n.args[0].attr for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_graph_read"
+            and n.args and isinstance(n.args[0], ast.Attribute)}
+    assert used == set(router_module.GRAPH_LANE_FUNCS) == {"get_graph_data", "get_graph_edges"}
+
+
+async def test_edges_do_not_wait_behind_a_model_read(lanes):
+    """2026-11-25: /edges 가 원격 PG JOIN(18,321행)을 한 줄 읽기 차선에서 돌아 검색 뒤에 줄을 섰다 — 3~30초.
+    LogosWorks 의 그래프 읽기(/data 3쪽 + /edges)가 늘 /edges 만큼 느렸다. /data 와 같은 메모리 그래프·같은 차선."""
+    app, service = lanes
+    async with await _client(app) as c:
+        t0 = time.monotonic()
+        slow = asyncio.create_task(c.get("/api/v1/ontology/graphs/ns/retrieve", params={"query": "q"}))
+        await asyncio.sleep(0.1)
+        r = await c.get("/api/v1/ontology/graphs/ns/edges")
+        took = time.monotonic() - t0
+        assert (await slow).status_code == 200
+    assert r.status_code == 200 and took < 0.6, f"/edges 가 검색(1s) 뒤에 줄을 섰다 — {took:.2f}s"
+
+
+def test_graph_edges_read_the_memory_graph_with_the_shared_contract(monkeypatch):
+    """서비스 함수 자체 — PG 를 부르지 않고 메모리 그래프에서, 백엔드 계약(정렬·필터·이름 해석) 그대로."""
+    import networkx as nx
+    from types import SimpleNamespace
+    from ontology.core import pg
+    from ontology.engines import knowledge_graph_clean as kgc
+    from ontology.server.service import OntologyBuilderService
+    g = nx.MultiDiGraph()
+    g.add_node("A:b", type="A", name="b")
+    g.add_node("A:a", type="A", name="a")
+    g.add_node("B:x", type="B", name="x")
+    g.add_edge("A:b", "B:x", predicate="p")
+    g.add_edge("A:a", "B:x", predicate="q")
+    monkeypatch.setattr(kgc, "get_knowledge_graph_engine", lambda ns: SimpleNamespace(graph=g))
+    monkeypatch.setattr(pg, "connect", lambda *a, **k: (_ for _ in ()).throw(AssertionError("PG 를 불렀다")))
+    svc = OntologyBuilderService.__new__(OntologyBuilderService)
+    monkeypatch.setattr(svc, "_namespace_exists", lambda ns: True, raising=False)
+    out = svc.get_graph_edges("ns")
+    assert out["total"] == 2 and [e["source_name"] for e in out["edges"]] == ["a", "b"]      # 이름순
+    assert svc.get_graph_edges("ns", predicate="p")["edges"][0]["target_name"] == "x"
+    monkeypatch.setattr(svc, "_namespace_exists", lambda ns: False, raising=False)
+    assert svc.get_graph_edges("none") is None                                               # 없는 네임스페이스 = 404 경로

@@ -88,7 +88,13 @@ class IntelligentAgentSelector:
             "feedback_off_policy": 0,     # 실행 에이전트 ≠ 샘플 — 실행 쪽으로 귀속
             "feedback_unmapped_agent": 0, # 실행 에이전트가 미등록 — 폐기
             "pending_evicted": 0,         # cap 초과로 밀려난 선택 수
+            # 적재 무결성 (2026-11-17) — 못 읽은 정책·차원이 다른 경험은 세어져야 보인다
+            "save_skipped_unloaded_policy": 0,
+            "train_skipped_state_dim": 0,
         }
+        # 디스크의 policy.pt 를 읽지 못했는가. 참이면 save_models 가 그 파일을 덮어쓰지 않는다 —
+        # 못 읽은 채 시작한 무작위 정책이 학습된 정책을 지우던 결함 (임베더가 다른 프로세스가 열 때).
+        self.policy_load_failed = False
 
         # Auto-load saved models
         if auto_load:
@@ -336,6 +342,19 @@ class IntelligentAgentSelector:
 
         # Sample batch
         experiences, weights, indices = self.experience_buffer.sample(batch_size)
+
+        # 다른 임베더 시절의 경험은 상태 차원이 다르다 — 섞이면 stack 이 죽는다 (경고만 남기고 학습이
+        # 석 달간 한 번도 돌지 않았다). 맞는 것만으로 학습하고, 뺀 수를 센다.
+        dim = self.config.rl.state_dim
+        keep = [i for i, e in enumerate(experiences) if tuple(e.state.shape) == (dim,)]
+        if len(keep) < len(experiences):
+            self.stats["train_skipped_state_dim"] += len(experiences) - len(keep)
+            experiences = [experiences[i] for i in keep]
+            indices = [indices[i] for i in keep]
+            if not experiences:
+                logger.warning(f"train_step: 표본 전부가 state_dim {dim} 과 다르다 — 학습하지 않는다")
+                return None
+        batch_size = len(experiences)
 
         # Prepare batch tensors
         states = torch.stack([e.state for e in experiences]).to(self.device)
@@ -604,9 +623,14 @@ class IntelligentAgentSelector:
             gnn_path = models_dir / "gnn.pt"
             torch.save(self.gnn_encoder.state_dict(), str(gnn_path))
 
-            # RL policy
+            # RL policy — 디스크의 정책을 못 읽은 채 시작했다면 덮어쓰지 않는다
             policy_path = models_dir / "policy.pt"
-            torch.save(self.rl_policy.state_dict_all(), str(policy_path))
+            if self.policy_load_failed:
+                self.stats["save_skipped_unloaded_policy"] += 1
+                logger.warning(f"policy.pt 를 읽지 못한 채 시작했다 — 덮어쓰지 않는다 ({policy_path}). "
+                               f"현재 state_dim {self.config.rl.state_dim}, 임베더 {self.config.embedding_model}")
+            else:
+                torch.save(self.rl_policy.state_dict_all(), str(policy_path))
 
             # Experience buffer
             buffer_path = models_dir / "buffer.pkl"
@@ -617,6 +641,7 @@ class IntelligentAgentSelector:
             config_data = {
                 "device": self.config.device,
                 "embedding_model": self.config.embedding_model,
+                "state_dim": self.config.rl.state_dim,
                 "stats": self.stats,
             }
             with open(config_path, "w") as f:
@@ -656,7 +681,9 @@ class IntelligentAgentSelector:
                 loaded = True
                 logger.debug("RL policy loaded")
             except Exception as e:
-                logger.warning(f"Policy load failed: {e}")
+                self.policy_load_failed = True
+                logger.warning(f"Policy load failed (디스크의 정책은 그대로 둔다 — 현재 state_dim "
+                               f"{self.config.rl.state_dim}, 임베더 {self.config.embedding_model}): {e}")
 
         # Experience buffer
         buffer_path = models_dir / "buffer.pkl"

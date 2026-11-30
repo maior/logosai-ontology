@@ -49,6 +49,7 @@ def _isolate_data_dirs(tmp_path_factory):
         ("ontology.core.experiment", "_DEFAULT_DATA_DIR"),
         ("ontology.core.retrieval_config", "_DEFAULT_DATA_DIR"),
         ("ontology.core.coverage_expectations", "_DEFAULT_DATA_DIR"),
+        ("ontology.core.sqlite_store", "_DEFAULT_DATA_DIR"),
         ("ontology.core.npy_backend", "_DEFAULT_CACHE_DIR"),
         ("ontology.engines.knowledge_graph_clean", "_DEFAULT_DATA_DIR"),
         ("ontology.server.service", "_DEFAULT_DATA_DIR"),

@@ -55,6 +55,20 @@ def plan_shape(plan_or_error: Any) -> str:
     return shape
 
 
+def validated_shape(plan: Any, validation_errors: List[str]) -> str:
+    """검증기가 거절한 계획은 운영에서 실행되지 않는다 — 예외 모양으로 적는다 (2026-11-18).
+
+    하네스가 에이전트 선택만 보던 동안, 같은 단계 형제를 참조해 거절되는 계획이 '맞게 골랐다'로
+    채점됐다. 운영에서 그 요청은 대체 답변으로 끝났다.
+
+    gap 을 선언한 계획은 예외다 — 운영은 계획 이벤트에서 gap 을 보고 생성 경로로 넘어가므로
+    검증에 닿지 않는다 (함께 붙는 자리표시 단계 `capability_gap` 은 등록된 에이전트가 아니다)."""
+    gap = getattr(plan, "capability_gap", None)
+    if isinstance(gap, dict) and gap.get("detected"):
+        return plan_shape(plan)
+    return "error:PlanValidationError" if validation_errors else plan_shape(plan)
+
+
 def at_level(shape: str, level: str = "plan") -> str:
     """비교 수준에 맞게 모양을 줄인다.
 
@@ -128,3 +142,72 @@ def compare(baseline: Dict[str, Any], current: Dict[str, Any]) -> List[Dict[str,
                          "kept_share": round(kept, 2), "unseen": unseen,
                          "baseline_counts": base["counts"], "current_counts": cur["counts"]})
     return findings
+
+
+# ── 정답 기준 채점 ────────────────────────────────────────────────────
+# compare 는 '달라졌는가'만 본다. 후보 목록을 바꾼 뒤 달라진 계획이 더 옳은지 그른지는
+# 시나리오에 적은 기준(expect)으로 실행 하나하나를 판정해 센다.
+
+def usage_summary(records: Iterable[Dict[str, Any]]) -> Dict[str, int]:
+    """한 번의 측정이 쓴 모델 호출 — 횟수·실패·입력·출력 토큰. 하네스는 Pulse 전송을 끄고 돌아
+    이 합계가 그 측정의 유일한 비용 기록이다."""
+    out = {"calls": 0, "failed": 0, "input_tokens": 0, "output_tokens": 0}
+    for r in records:
+        out["calls"] += 1
+        out["failed"] += not r.get("success", True)
+        out["input_tokens"] += int(r.get("input_tokens") or 0)
+        out["output_tokens"] += int(r.get("output_tokens") or 0)
+    return out
+
+
+def _stages(shape: str) -> List[List[str]]:
+    body = shape.split(" | gap")[0]
+    if body == "∅":
+        return []
+    return [[a for a in part[2:-1].split(",") if a] for part in body.split(" → ")]
+
+
+def meets(shape: str, expect: Dict[str, Any]) -> bool:
+    """실행 하나의 계획 모양이 기준을 채우는가.
+
+    need   — 묶음의 목록. 묶음마다 그 안의 에이전트 중 하나는 계획에 있어야 한다.
+    last   — 마지막 단계에 이 중 하나가 있어야 한다 (산출물을 만든 뒤 딴 단계로 끝나면 안 된다).
+    forbid — 계획 어디에도 있으면 안 된다.
+    order  — [앞, 뒤] 쌍의 목록. 둘 다 계획에 있으면 앞이 뒤보다 이른 단계에 있어야 한다
+             (뒤가 앞의 결과를 받는 요청 — 같은 단계에 나란히 있으면 받을 수 없다).
+    gap    — gap 선언 여부가 이 값과 같아야 한다.
+    오류는 어떤 기준도 채우지 못한다. 빈 계획은 gap 을 기대하는 요청에서만 통과한다.
+    """
+    if shape.startswith("error:"):
+        return False
+    stages = _stages(shape)
+    used = {a for st in stages for a in st}
+    if "gap" in expect and shape.endswith("| gap") != bool(expect["gap"]):
+        return False
+    if not stages:                      # 빈 계획은 gap 을 선언해야 하는 요청에서만 받아들인다
+        return expect.get("gap") is True and not expect.get("need") and not expect.get("last")
+    if any(not used & set(group) for group in expect.get("need", [])):
+        return False
+    if expect.get("last") and not set(stages[-1]) & set(expect["last"]):
+        return False
+    for first, then in expect.get("order", []):
+        at_first = [i for i, st in enumerate(stages) if first in st]
+        at_then = [i for i, st in enumerate(stages) if then in st]
+        if at_first and at_then and min(at_first) >= min(at_then):
+            return False
+    return not used & set(expect.get("forbid", []))
+
+
+def score(summaries: Dict[str, Dict[str, Any]], expects: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """시나리오별 {n, ok} 와 합계. 기준이 없는 시나리오는 세지 않고 unjudged 로 알린다."""
+    out: Dict[str, Any] = {"scenarios": {}, "unjudged": [], "ok": 0, "n": 0}
+    for sid, s in summaries.items():
+        if sid not in expects:
+            out["unjudged"].append(sid)
+            continue
+        counts = s.get("raw_counts") or s.get("counts") or {}
+        ok = sum(c for shape, c in counts.items() if meets(shape, expects[sid]))
+        out["scenarios"][sid] = {"n": s["n"], "ok": ok}
+        out["ok"] += ok
+        out["n"] += s["n"]
+    return out

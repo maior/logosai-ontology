@@ -40,6 +40,30 @@ async def _read(fn, *args, **kwargs):
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(_READ_EXECUTOR, functools.partial(fn, *args, **kwargs))
 
+
+# ── 그래프 읽기 차선 (2026-10-30) ─────────────────────────────────────────
+# 위 스레드 1개는 모델을 쓰는 검색까지 맡는다. 검색 한 번이 6~25초(모델이 스왑으로 밀려나
+# 매번 다시 읽힌다 — 실측)인 동안 모델과 무관한 그래프 읽기(/data)까지 줄을 서, LogosWorks
+# 포털이 30초씩 '불러오는 중'이었다. 모델을 안 쓰는 그래프 읽기만 별도 스레드로 보낸다 —
+# 모델은 여전히 위 한 스레드에서만 돈다. 이미 메모리에 올라온 네임스페이스만 여기로 온다:
+# 첫 적재(get_knowledge_graph_engine)는 잠금이 없어 두 스레드가 동시에 적재하면 안 된다.
+# 계약: tests/test_server_read_offload.py
+GRAPH_LANE_FUNCS = ("get_graph_data", "get_graph_edges")   # 모델·PG 연결을 쓰지 않는 메모리 그래프 읽기만
+_GRAPH_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ontology-graph-read")
+
+
+def _namespace_loaded(namespace: str) -> bool:
+    from ..engines.knowledge_graph_clean import _kg_instances
+    return namespace in _kg_instances
+
+
+async def _graph_read(fn, namespace, *args, **kwargs):
+    """모델 없는 그래프 읽기 — 이미 올라온 네임스페이스면 그래프 차선, 아니면 기존 읽기 차선."""
+    if getattr(fn, "__name__", "") not in GRAPH_LANE_FUNCS or not _namespace_loaded(namespace):
+        return await _read(fn, namespace, *args, **kwargs)
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_GRAPH_EXECUTOR, functools.partial(fn, namespace, *args, **kwargs))
+
 _service: Optional[OntologyBuilderService] = None
 
 
@@ -268,9 +292,14 @@ async def get_graph(
 async def get_graph_data(
     namespace: str,
     limit: int = Query(default=300, ge=1, le=2000),
+    attrs: bool = Query(default=False),
+    offset: int = Query(default=0, ge=0),
+    types: Optional[str] = Query(default=None, description="쉼표로 구분한 노드 타입 — 그 타입만"),
     service: OntologyBuilderService = Depends(get_ontology_service),
 ):
-    return (await _read(service.get_graph_data, namespace, limit=limit))
+    node_types = [x.strip() for x in types.split(",") if x.strip()] if types else None
+    return (await _graph_read(service.get_graph_data, namespace, limit=limit, include_attrs=attrs,
+                              offset=offset, node_types=node_types))
 
 
 @router.get("/namespaces")
@@ -1398,6 +1427,8 @@ _WRITE_ERROR_STATUS = {
     "edge_not_found": 404,
     "view_not_found": 404,
     "type_not_found": 404,
+    "action_not_found": 404,
+    "action_invalid": 422,
     "duplicate": 409,
     "invalid": 400,
     "pg_unavailable": 503,
@@ -1471,8 +1502,13 @@ async def list_edges(
 ):
     """엣지 목록 — 술어(+선택적 시그니처)로 거른 관계들. 양끝 노드의 이름·
     타입이 해석돼 실려온다. 술어를 '나열만' 하던 스키마에 관리 진입점을 준다."""
-    result = (await _read(service.list_edges, namespace, predicate=predicate,
-                                source_type=source_type, target_type=target_type))
+    # 올라온 네임스페이스는 메모리 그래프·그래프 차선(/data 와 같다), 아니면 종전 경로(첫 적재는 한 줄 차선)
+    if _namespace_loaded(namespace):
+        result = await _graph_read(service.get_graph_edges, namespace, predicate=predicate,
+                                   source_type=source_type, target_type=target_type)
+    else:
+        result = (await _read(service.list_edges, namespace, predicate=predicate,
+                                    source_type=source_type, target_type=target_type))
     if result is None:
         raise HTTPException(status_code=404,
                             detail=f"namespace '{namespace}' not found")
@@ -1502,6 +1538,38 @@ class NodeCreateRequest(BaseModel):
     aliases: List[str] = Field(default_factory=list)
     attrs: Dict[str, Any] = Field(default_factory=dict)
     actor: str = ""
+
+
+class TextIngestRequest(BaseModel):
+    source: str
+    text: str
+    node_id: str = ""
+    actor: str = ""
+
+
+@router.post("/graphs/{namespace}/documents/text")
+async def ingest_text(
+    namespace: str,
+    request: TextIngestRequest,
+    service: OntologyBuilderService = Depends(get_ontology_service),
+):
+    """추출 없는 본문 저장 — 청크 + 근거 링크만, LLM 0콜. 같은 source 는 교체."""
+    _guard_protected_write(namespace)
+    return _unwrap_write(service.ingest_text(
+        namespace, request.source, request.text,
+        node_id=request.node_id, actor=request.actor))
+
+
+@router.delete("/graphs/{namespace}/documents/text")
+async def delete_text(
+    namespace: str,
+    source: str = Query(...),
+    actor: str = Query(""),
+    service: OntologyBuilderService = Depends(get_ontology_service),
+):
+    """본문 삭제 — ingest_text 의 짝. 한 source 의 청크를 저장소·색인에서 지운다. 노드는 그대로."""
+    _guard_protected_write(namespace)
+    return _unwrap_write(service.delete_text(namespace, source, actor=actor))
 
 
 @router.post("/graphs/{namespace}/nodes")
@@ -1882,6 +1950,8 @@ class TypeDeclRequest(BaseModel):
     description: str = ""
     deprecated: bool = False
     actor: str = ""
+    parent: Optional[str] = None                 # 클래스 부모 (None = 유지)
+    properties: Optional[Dict[str, Any]] = None  # 프로퍼티 스키마 (None = 유지)
 
 
 @router.put("/graphs/{namespace}/schema/type")
@@ -1894,4 +1964,79 @@ async def set_type_decl(
     _guard_protected_write(namespace)
     return _unwrap_write(service.set_type_decl(
         namespace, request.type, description=request.description,
-        deprecated=request.deprecated, actor=request.actor))
+        deprecated=request.deprecated, actor=request.actor,
+        parent=request.parent, properties=request.properties))
+
+
+class ActionDeclRequest(BaseModel):
+    name: str
+    description: str = ""
+    affects: List[str] = Field(default_factory=list)
+    params: Dict[str, Any] = Field(default_factory=dict)
+    actor: str = ""
+
+
+class FunctionDeclRequest(BaseModel):
+    name: str
+    description: str = ""
+    input_type: str = ""
+    output: Dict[str, Any] = Field(default_factory=dict)
+    version: str = "1"
+    actor: str = ""
+
+
+class ActionApplyRequest(BaseModel):
+    params: Dict[str, Any] = Field(default_factory=dict)
+    edits: List[Dict[str, Any]] = Field(default_factory=list)
+    actor: str = ""
+    dry_run: bool = False
+
+
+@router.put("/graphs/{namespace}/schema/action")
+async def set_action_decl(namespace: str, request: ActionDeclRequest,
+                          service: OntologyBuilderService = Depends(get_ontology_service)):
+    """액션 선언 — 파라미터 스키마 + 건드릴 수 있는 클래스(affects)."""
+    _guard_protected_write(namespace)
+    return _unwrap_write(service.set_action_decl(namespace, request.name, request.description,
+                                                 affects=request.affects, params=request.params,
+                                                 actor=request.actor))
+
+
+@router.put("/graphs/{namespace}/schema/function")
+async def set_function_decl(namespace: str, request: FunctionDeclRequest,
+                            service: OntologyBuilderService = Depends(get_ontology_service)):
+    """함수 선언 — 입력 클래스 → 출력 프로퍼티. 로직은 앱에, 결과는 derive 로 노드에."""
+    _guard_protected_write(namespace)
+    return _unwrap_write(service.set_function_decl(namespace, request.name, request.description,
+                                                   input_type=request.input_type, output=request.output,
+                                                   version=request.version, actor=request.actor))
+
+
+@router.get("/graphs/{namespace}/model")
+async def get_model(namespace: str, service: OntologyBuilderService = Depends(get_ontology_service)):
+    """클래스(계층·상속 프로퍼티·인스턴스 수)·술어·액션(실행 수)·함수 — 한 번에."""
+    result = await _read(service.get_model, namespace)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"namespace '{namespace}' not found")
+    return result
+
+
+@router.post("/graphs/{namespace}/actions/{action}/apply")
+async def apply_action(namespace: str, action: str, request: ActionApplyRequest,
+                       service: OntologyBuilderService = Depends(get_ontology_service)):
+    """액션 적용 — 전부 검사한 뒤에만 쓴다(하나라도 틀리면 422, 아무것도 쓰지 않음). 이력은 actions/log."""
+    _guard_protected_write(namespace)
+    return _unwrap_write(service.apply_action(namespace, action, params=request.params, edits=request.edits,
+                                              actor=request.actor, dry_run=request.dry_run))
+
+
+@router.get("/graphs/{namespace}/actions/log")
+async def get_action_log(namespace: str, node_id: Optional[str] = Query(default=None),
+                         action: Optional[str] = Query(default=None),
+                         limit: int = Query(default=100, ge=1, le=1000),
+                         offset: int = Query(default=0, ge=0),
+                         service: OntologyBuilderService = Depends(get_ontology_service)):
+    """액션 실행 이력 — 노드별(그 노드를 바꾼 액션)·액션별, 최신순. 거부된 시도도 남는다.
+    한 번에 1000 까지 — 그 너머는 offset 으로 넘기고 total 로 끝을 안다."""
+    return await _read(service.get_action_log, namespace, node_id=node_id, action=action, limit=limit,
+                       offset=offset)

@@ -973,10 +973,28 @@ class KnowledgeGraphEngine(KnowledgeGraph):
             # (surgical upsert/delete), 인제스트/빌드는 _mirror_to_pg(증분)가 이미
             # 담당한다. 여기서 sync_from_graph 를 부르면 full-graph diff 라 중복이고,
             # in-memory 그래프가 부분일 때 PG 를 잘못 삭제할 위험이 있다(축 5).
+            # SQLite 는 다르다: 로컬 파일이라 diff 가 싸고, 엔진 그래프는 항상 통째로
+            # 적재된 것이다(부분 하이드레이트는 아래 get_knowledge_graph_engine 이 막는다).
+            # 체크포인트를 쓰는 모든 경로가 여기를 지나므로 쓰기 경로 누락이 없다.
+            if path is None:
+                self._sync_sqlite()
             return True
         except Exception as e:
             logger.error(f"KG checkpoint save failed: {e}")
             return False
+
+    def _sync_sqlite(self) -> None:
+        """ONTOLOGY_GRAPH_BACKEND=sqlite 이면 그래프를 SQLite 에 증분 미러.
+        실패는 ERROR 로 남기고 저장 자체는 성공으로 둔다(JSON 은 이미 썼다)."""
+        try:
+            from ..core import graph_store
+            if not graph_store.sqlite_backed(self.namespace):
+                return
+            store = graph_store.get_sqlite_store()
+            if store is not None:
+                store.sync_from_graph(self.namespace, self.graph_engine.graph)
+        except Exception as e:
+            logger.error(f"❌ SQLite 미러 실패({self.namespace}) — JSON 만 최신: {e}")
 
     def load_from_disk(self, path: Optional[str] = None) -> bool:
         """Load the knowledge graph from a JSON checkpoint.
@@ -1020,6 +1038,39 @@ class KnowledgeGraphEngine(KnowledgeGraph):
 _kg_instances: Dict[str, KnowledgeGraphEngine] = {}
 
 
+def _hydrate_from_sqlite(engine: "KnowledgeGraphEngine", namespace: str) -> bool:
+    """SQLite 에 이 네임스페이스가 있으면 그것이 진실 — 새 그래프에 채운 뒤 통째로
+    갈아 끼운다(도중 실패 시 부분 그래프가 남아 다음 저장이 행을 지우지 않도록)."""
+    from ..core import graph_store
+    store = graph_store.get_sqlite_store()
+    if store is None or not store.has_namespace(namespace):
+        return False
+    fresh = nx.MultiDiGraph()
+    counts = store.hydrate_graph(namespace, fresh)
+    engine.graph_engine.graph = fresh
+    engine.visualization_engine.graph = fresh
+    logger.info(f"🗄️ KG hydrated from SQLite: {counts['nodes']} nodes, "
+                f"{counts['edges']} edges (namespace={namespace})")
+    return True
+
+
+def _adopt_into_sqlite(engine: "KnowledgeGraphEngine", namespace: str) -> None:
+    try:
+        from ..core import graph_store
+        if not graph_store.sqlite_backed(namespace):
+            return
+        store = graph_store.get_sqlite_store()
+        if store is None or store.has_namespace(namespace):
+            return
+        if engine.graph.number_of_nodes() == 0 and not engine.checkpoint_path.exists():
+            return   # 아무것도 없던 네임스페이스 — 빈 행을 만들지 않는다
+        counts = store.sync_from_graph(namespace, engine.graph)
+        logger.info(f"🗄️ JSON 체크포인트를 SQLite 로 흡수: {namespace} "
+                    f"({counts['nodes']} nodes, {counts['edges']} edges)")
+    except Exception as e:
+        logger.error(f"❌ SQLite 흡수 실패({namespace}) — JSON 만 내구 사본: {e}")
+
+
 def get_knowledge_graph_engine(namespace: str = "default") -> KnowledgeGraphEngine:
     """Return the shared KnowledgeGraphEngine for a namespace.
 
@@ -1050,11 +1101,16 @@ def get_knowledge_graph_engine(namespace: str = "default") -> KnowledgeGraphEngi
                 logger.info(f"🗄️ KG hydrated from PG: {counts['nodes']} nodes, "
                             f"{counts['edges']} edges (namespace={namespace})")
                 loaded = True
+            elif graph_store.sqlite_backed(namespace):
+                loaded = _hydrate_from_sqlite(engine, namespace)
         except Exception as ex:
-            logger.warning(f"⚠️ PG hydrate 실패 → JSON fallback "
+            logger.warning(f"⚠️ 내구 저장소(PG/SQLite) hydrate 실패 → JSON fallback "
                            f"(namespace={namespace}): {ex}")
         if not loaded:
             engine.load_from_disk()
+            # SQLite 가 이 네임스페이스를 아직 모르면 JSON 을 흡수한다 — 켜는 순간
+            # JSON 이 유일한 내구 사본인 상태를 끝낸다(이전 CLI 없이도).
+            _adopt_into_sqlite(engine, namespace)
         _kg_instances[namespace] = engine
         logger.info(f"🧠 KG singleton initialized (namespace={namespace})")
     return _kg_instances[namespace]

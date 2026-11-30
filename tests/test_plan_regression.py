@@ -166,3 +166,107 @@ def test_registry_fingerprint_ignores_order_but_not_content():
     c = [{"agent_id": "x", "description": "d1 changed"}, {"agent_id": "y", "description": "d2"}]
     assert registry_fingerprint(a) == registry_fingerprint(b)
     assert registry_fingerprint(a) != registry_fingerprint(c)
+
+
+# ── 정답 기준 채점 (2026-11-11) ───────────────────────────────────────
+# 기준선은 '지금의 계획'이지 '옳은 계획'이 아니다. 후보 목록을 바꾼 두 측정 중 어느 쪽이 옳은지는
+# 변화만으로는 못 가린다 — 시나리오마다 받아들일 계획의 조건을 적고 실행 분포를 그 조건으로 센다.
+
+from ontology.orchestrator.plan_regression import meets, score  # noqa: E402
+
+
+def test_need_is_satisfied_by_any_alternative_in_each_group():
+    exp = {"need": [["restaurant_finder_agent", "google_place_agent"], ["pptx_generator_agent"]]}
+    assert meets("S[google_place_agent] → S[pptx_generator_agent]", exp)
+    assert not meets("S[internet_agent] → S[pptx_generator_agent]", exp)      # 첫 묶음이 없다
+    assert not meets("S[google_place_agent]", exp)                            # 둘째 묶음이 없다
+
+
+def test_last_checks_only_the_final_stage():
+    exp = {"last": ["pptx_generator_agent"]}
+    assert meets("P[a,b] → S[pptx_generator_agent]", exp)
+    assert not meets("P[b,pptx_generator_agent] → S[content_formatter_agent]", exp)   # 만들고 나서 딴 것으로 끝난다
+
+
+def test_forbid_rejects_a_plan_that_uses_the_agent_anywhere():
+    exp = {"forbid": ["weather_agent"]}
+    assert meets("S[llm_search_agent]", exp)
+    assert not meets("S[weather_agent]", exp)
+    assert not meets("P[llm_search_agent,weather_agent] → S[x]", exp)
+
+
+def test_agent_names_match_whole_ids_not_substrings():
+    assert not meets("S[samsung_data_visualization_agent]", {"need": [["data_visualization_agent"]]})
+    assert meets("S[samsung_data_visualization_agent]", {"forbid": ["data_visualization_agent"]})
+
+
+def test_gap_expectation_is_checked_both_ways():
+    assert meets("S[code_generation_agent] | gap", {"gap": True})
+    assert not meets("S[code_generation_agent]", {"gap": True})
+    assert not meets("S[llm_search_agent] | gap", {"gap": False})
+    assert meets("S[llm_search_agent]", {"gap": False})
+
+
+def test_errors_and_empty_plans_never_meet_a_criterion():
+    assert not meets("error:TimeoutError", {"forbid": ["x"]})
+    assert not meets("∅", {"need": [["a"]]})
+    assert not meets("∅ | gap", {"last": ["a"]})
+    assert not meets("∅", {"forbid": ["x"]})                  # 아무것도 안 한 계획은 금지 조건만으로 통과하지 않는다
+    assert meets("∅ | gap", {"gap": True})                    # 만들 수 없다고만 답한 것은 gap 요청의 옳은 답
+
+
+def test_score_counts_runs_and_leaves_unjudged_scenarios_out():
+    summaries = {"A": {"n": 8, "raw_counts": {"S[weather_agent]": 6, "S[llm_search_agent]": 2}},
+                 "B": {"n": 8, "counts": {"S[x]": 8}},                 # raw_counts 없는 옛 기준선
+                 "C": {"n": 8, "raw_counts": {"S[y]": 8}}}             # 기준 없음
+    out = score(summaries, {"A": {"forbid": ["weather_agent"]}, "B": {"need": [["x"]]}})
+    assert out["scenarios"]["A"] == {"n": 8, "ok": 2}
+    assert out["scenarios"]["B"] == {"n": 8, "ok": 8}
+    assert "C" not in out["scenarios"] and out["unjudged"] == ["C"]
+    assert (out["ok"], out["n"]) == (10, 16)
+
+
+# ── 검증기를 통과하지 못한 계획 · 단계 순서 (2026-11-18) ────────────────────────
+# 하네스가 계획을 검증기에 넣지 않아, 운영에서는 거절돼 대체 답변으로 끝나는 계획이 '에이전트는
+# 맞게 골랐다'로 채점됐다. 선택기 힌트를 끌 때 총점이 같다고 본 측정이 그 구멍을 지나갔다.
+
+def test_a_plan_the_validator_rejects_is_recorded_as_an_error_shape():
+    from ontology.orchestrator.plan_regression import validated_shape
+    plan = _plan(("parallel", ["currency_exchange_agent", "calculator_agent"]))
+    assert validated_shape(plan, []) == plan_shape(plan) == "P[calculator_agent,currency_exchange_agent]"
+    rejected = validated_shape(plan, ["First stage agent 'calculator_agent' has input_from dependency"])
+    assert rejected == "error:PlanValidationError"
+    assert not meets(rejected, {"need": [["currency_exchange_agent"]]})
+
+
+def test_a_gap_plan_is_not_judged_by_the_validator():
+    """운영은 gap 을 계획 이벤트에서 처리한다 — 검증기의 '등록되지 않은 에이전트' 는 거기서 뜻이 없다."""
+    from ontology.orchestrator.plan_regression import validated_shape
+    plan = _plan(("sequential", ["capability_gap"]), gap=True)
+    assert validated_shape(plan, ["Agent 'capability_gap' not found in registry"]) == "S[capability_gap] | gap"
+
+
+def test_order_requires_the_first_agent_in_an_earlier_stage():
+    expect = {"order": [["currency_exchange_agent", "calculator_agent"]]}
+    assert meets("S[currency_exchange_agent] → S[calculator_agent]", expect)
+    assert meets("P[currency_exchange_agent] → S[calculator_agent] → S[llm_search_agent]", expect)
+    assert not meets("P[calculator_agent,currency_exchange_agent] → S[llm_search_agent]", expect)   # 같은 단계 — 환율 없이 계산한다
+    assert not meets("S[calculator_agent] → S[currency_exchange_agent]", expect)
+
+
+def test_order_does_not_demand_agents_that_are_absent():
+    """순서는 둘 다 있을 때만 본다 — 있어야 하는지는 need 가 정한다."""
+    expect = {"order": [["currency_exchange_agent", "calculator_agent"]]}
+    assert meets("S[currency_exchange_agent] → S[llm_search_agent]", expect)
+    assert not meets("S[llm_search_agent]", {**expect, "need": [["currency_exchange_agent"]]})
+
+
+def test_the_two_step_dependency_scenario_is_in_the_set():
+    import json
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[1] / "scripts" / "plan_regression" / "scenarios.json"
+    if not path.exists():
+        pytest.skip("시나리오 파일은 공개 저장소에 싣지 않는다")
+    x8 = next(s for s in json.loads(path.read_text(encoding="utf-8"))["scenarios"] if s["id"] == "X8")
+    assert "150달러" in x8["query"] and x8["expect"]["need"] == [["currency_exchange_agent"]]
+    assert x8["expect"]["order"] == [["currency_exchange_agent", "calculator_agent"]]

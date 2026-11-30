@@ -5,9 +5,12 @@ service 가 KG 엔진의 `.graph`(NetworkX)를 직접 순회하던 것을 이 �
 
   · InMemoryGraphStore  — 현재 동작(NetworkX 스캔). 기본이자 폴백.
   · PostgresGraphStore  — 인덱스 질의(ontology.node/edge). 진실 원본.
+  · SqliteGraphStore    — 같은 모델을 로컬 파일 하나에(core/sqlite_store.py).
+                          PostgreSQL 없는 온프레미스용.
 
-선택: env ONTOLOGY_GRAPH_BACKEND=memory|postgres. postgres 인데 불가하면
-memory 로 degrade(ES/PG 백엔드와 동일한 계약 — 조용한 실패 금지, WARNING 남김).
+선택: env ONTOLOGY_GRAPH_BACKEND=memory|postgres|sqlite. postgres/sqlite 인데
+불가하면 memory 로 degrade(ES/PG 백엔드와 동일한 계약 — 조용한 실패 금지,
+WARNING 남김).
 
 **계약**: 세 읽기 메서드(list_nodes/list_edges/list_neighbors)의 반환 dict 는
 두 구현이 키·형태 동일해야 한다 — 관리 콘솔·Graph3D 는 백엔드를 모른 채 같은
@@ -28,7 +31,35 @@ DEFAULT_COUNT_CAP = 10000
 
 def _backend_choice() -> str:
     choice = (os.environ.get("ONTOLOGY_GRAPH_BACKEND", "memory") or "memory").strip().lower()
-    return "postgres" if choice == "postgres" else "memory"
+    return choice if choice in ("postgres", "sqlite") else "memory"
+
+
+def sqlite_backed(namespace: str) -> bool:
+    """SQLite 가 내구 저장소인가 — 전역 선택(ONTOLOGY_GRAPH_BACKEND=sqlite)이면 전부.
+
+    PG 처럼 네임스페이스 허용목록을 두지 않는다: 로컬 파일 하나라 점진 이전할
+    이유(원격 DB 부하·위험)가 없고, 일부만 내구화하면 "어느 것이 디스크에 있나"를
+    운영자가 기억해야 한다. 첫 적재 때 JSON 체크포인트를 흡수하므로 켜는 순간
+    전 네임스페이스가 SQLite 로 넘어간다."""
+    return _backend_choice() == "sqlite"
+
+
+_sqlite_stores: Dict[str, Any] = {}
+
+
+def get_sqlite_store():
+    """ONTOLOGY_SQLITE_PATH(기본 data/ontology.sqlite3) 의 SqliteGraphStore — 경로별 1개.
+    열 수 없으면 None + WARNING (호출측은 memory/JSON 으로 degrade)."""
+    from . import sqlite_store
+    path = sqlite_store.default_path()
+    key = str(path)
+    if key not in _sqlite_stores:
+        try:
+            _sqlite_stores[key] = sqlite_store.SqliteGraphStore(path)
+        except Exception as e:
+            logger.warning(f"⚠️ SQLite 저장소 불가({path}: {e}) — memory 로 degrade")
+            return None
+    return _sqlite_stores[key]
 
 
 def _pg_namespaces() -> set:
@@ -41,8 +72,12 @@ def _pg_namespaces() -> set:
 
 
 def pg_backed(namespace: str) -> bool:
-    """이 네임스페이스가 PG 로 서빙되는가 — 전역 postgres 이거나 허용목록에 포함."""
-    return _backend_choice() == "postgres" or namespace in _pg_namespaces()
+    """이 네임스페이스가 PG 로 서빙되는가 — 전역 postgres 이거나 허용목록에 포함.
+    sqlite 를 고르면 PG 는 끼어들지 않는다(온프레미스 — 내구 저장소는 하나)."""
+    choice = _backend_choice()
+    if choice == "sqlite":
+        return False
+    return choice == "postgres" or namespace in _pg_namespaces()
 
 
 # 컬럼으로 승격되는 노드/엣지 attrs — 나머지는 properties(jsonb)로 간다.
@@ -893,6 +928,15 @@ class PostgresGraphStore(GraphStore):
                  json.dumps(props, ensure_ascii=False)))
             conn.commit()
 
+    def delete_namespace(self, namespace):
+        """네임스페이스의 노드·엣지를 전부 지운다 — 네임스페이스 삭제가 PG(진실)까지 닿게.
+        빠지면 같은 이름으로 다시 만들 때 옛 그래프가 PG 에서 되살아난다 (2026-10-17 실측)."""
+        s = self.schema
+        with self._pg.connect() as conn, conn.cursor() as cur:
+            cur.execute(f"DELETE FROM {s}.edge WHERE namespace=%s", (namespace,))
+            cur.execute(f"DELETE FROM {s}.node WHERE namespace=%s", (namespace,))
+            conn.commit()
+
     def delete_node(self, namespace, node_id):
         s = self.schema
         with self._pg.connect() as conn, conn.cursor() as cur:
@@ -1027,5 +1071,14 @@ def create_graph_store(namespace: str,
         if pg.available():
             return PostgresGraphStore(namespace, pg.get_schema())
         logger.warning(f"'{namespace}' PG 대상이나 접속 불가 "
+                       "— InMemoryGraphStore 로 degrade")
+    if sqlite_backed(namespace):
+        store = get_sqlite_store()
+        if store is not None:
+            # 엔진을 먼저 띄운다 — 첫 적재가 JSON 체크포인트를 SQLite 로 흡수하므로
+            # 이 순서가 아니면 이전 전 네임스페이스가 빈 그래프로 보인다.
+            get_knowledge_graph_engine(namespace)
+            return store
+        logger.warning(f"'{namespace}' SQLite 대상이나 열 수 없음 "
                        "— InMemoryGraphStore 로 degrade")
     return InMemoryGraphStore(get_knowledge_graph_engine(namespace).graph, count_cap)

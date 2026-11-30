@@ -43,9 +43,12 @@ __sdk_base__ = "logosai.orchestration.planner"
 try:
     from logosai.orchestration.planner import (  # noqa: F401 — 공개 이름 재노출
         QueryPlanner as _SDKQueryPlanner,
+        absorb_gap_with_general_agent,
         backfill_gap_for_empty_plan,
         critique_plan,
+        enforce_fit_gate,
         merge_independent_stages,
+        report_planner_usage,
         normalize_capability_gap,
     )
 except ModuleNotFoundError as _e:
@@ -185,6 +188,27 @@ async def enforce_exclusion_gate(
     return plan_data, violations
 
 
+def orphaned_by_removal(plan_data: Dict[str, Any], removed: List[str]) -> bool:
+    """뺀 에이전트의 출력(`stage_N.<agent_id>`)을 입력으로 적은 에이전트가 계획에 남아 있는가."""
+    gone = set(removed or [])
+    for st in plan_data.get("stages") or []:
+        for ag in st.get("agents", []):
+            refs = ag.get("input_from")
+            for r in refs if isinstance(refs, list) else []:
+                if isinstance(r, str) and "." in r and r.split(".", 1)[1] in gone:
+                    return True
+    return False
+
+
+
+
+def selector_hint_enabled() -> bool:
+    """플래너 프롬프트에 선택기(GNN+RL·KG) 추천을 넣는가. 기본 끔 — LOGOS_PLANNER_SELECTOR_HINT=true 로 켠다.
+
+    측정(2026-11-17): 켠 것과 끈 것의 계획 점수가 같고(264 vs 266 / 280, 139 vs 140 / 152) 실패하는
+    시나리오만 옮긴다. 학습된 정책은 신뢰도가 거의 전부 0.94 이상이라 '강력 추천'으로 들어가 빈 입력·시각
+    질문을 엉뚱한 에이전트로 민다. 요청마다 선택 단계가 붙는 값을 하지 못한다."""
+    return os.environ.get("LOGOS_PLANNER_SELECTOR_HINT", "").strip().lower() in ("1", "true", "yes", "on")
 
 
 class QueryPlanner(_SDKQueryPlanner):
@@ -210,8 +234,19 @@ class QueryPlanner(_SDKQueryPlanner):
     TEMPERATURE = 0.3
     MAX_TOKENS = 4096
 
+    #: 에이전트 목록을 줄인 형태로 넣는다 (id 와 같은 이름·기본 입출력 줄·빈 줄 생략). **기본은 끔.**
+    #: 2026-11-17 측정 (35 시나리오 × 8회, 조건을 번갈아 실행, 정답 기준 통과):
+    #:   전체 형태 264 · 266 / 280   |  줄인 형태(태그도 뺌) 267  |  줄인 형태(태그 남김) 264
+    #: 총점은 구분되지 않고 실패하는 시나리오만 바뀐다 — 태그를 남기고 정보 없는 줄만 빼도
+    #: X2(날씨 비교)의 마지막 단계가 8회 중 4회 analysis_agent 로 갔다(전체 형태 1회) — 실행하면
+    #: "분석할 숫자 데이터가 없습니다"로 실패하는 계획이다. D4 2 → 0, B3 2 → 7 도 같이 움직였다.
+    #: (실서비스는 전체 형태에서도 X2 를 analysis_agent 로 보낸다, 3/3 — 선택기·레지스트리가 하네스와 다르다.)
+    #: 프롬프트는 8%(태그 남김) ~ 19%(태그 뺌) 줄지만 그 값으로 살 만한 변화가 아니다.
+    #: 켜려면 scripts/plan_regression.py 로 양쪽을 재고 기준선·황금 기록을 그 조건으로 다시 뜰 것.
+    COMPACT_AGENT_LISTING = False
+
     # GNN+RL Configuration
-    USE_HYBRID_SELECTOR = True  # Enable HybridAgentSelector for agent selection
+    USE_HYBRID_SELECTOR = selector_hint_enabled()
     HYBRID_CONFIDENCE_THRESHOLD = 0.6  # Minimum confidence to use hybrid selection
 
     def __init__(
@@ -301,14 +336,16 @@ class QueryPlanner(_SDKQueryPlanner):
                     logger.info(f"[QueryPlanner] ExclusionGate 기각: {_viol}")
                     # 관문 제거로 계획이 비면 위반 에이전트 금지를 명시해 1회 재계획
                     # (제거만 하고 대체를 안 넣으면 gap 백필로 오배송 — 2026-07-15 실측)
-                    if not (plan_data.get("stages") or []):
+                    # 남은 단계가 뺀 에이전트의 결과를 받기로 돼 있어도 재계획한다 — 그대로 두면
+                    # 검증기가 거절하고 요청이 대체 답변으로 끝난다 (2026-11-18 실측)
+                    if not (plan_data.get("stages") or []) or orphaned_by_removal(plan_data, _viol):
                         retry_prompt = (
                             prompt
                             + "\n\n[제약] 다음 에이전트는 이 쿼리의 대상이 아니므로 절대 사용하지 마라: "
                             + ", ".join(_viol)
                             + "\n같은 역할의 범용 에이전트로 계획을 다시 구성하라."
                         )
-                        logger.info("[QueryPlanner] 빈 계획 → 위반 에이전트 제외 재계획 1회")
+                        logger.info("[QueryPlanner] 빈 계획·끊긴 입력 → 위반 에이전트 제외 재계획 1회")
                         response = await self._call_llm(retry_prompt)
                         plan_data = self._parse_llm_response(response)
                         # 재계획 결과도 관문 검사 (동일 위반 재발 방지)
@@ -318,6 +355,73 @@ class QueryPlanner(_SDKQueryPlanner):
                             logger.warning(f"[QueryPlanner] 재계획도 배제 위반: {_viol2}")
         except Exception as _ge:
             logger.warning(f"[QueryPlanner] ExclusionGate 오류 (계획 계속): {_ge}")
+        return plan_data
+
+    #: 적합 판정에서 빠지는 범용 에이전트 — 맞는 전문 에이전트가 없을 때 받아 주는 역할이라
+    #: "이 요청을 할 수 있나"로 재면 인사·무의미한 입력까지 '불가'가 나온다 (실측 2026-11-17).
+    FIT_GATE_EXEMPT = frozenset({"llm_search_agent", "internet_agent"})
+
+    @staticmethod
+    def fit_gate_enabled() -> bool:
+        """끄기: LOGOS_PLAN_FIT_GATE=false (값으로 판정 — 존재 여부가 아니다)."""
+        return os.environ.get("LOGOS_PLAN_FIT_GATE", "true").strip().lower() not in ("0", "false", "no", "off")
+
+    async def _apply_fit_gate(
+        self, query: str, prompt: str, plan_data: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """단일 에이전트 계획의 적합 판정 (2026-11-17). 배제 관문은 마커가 있는 에이전트만,
+        계획 비평은 에이전트가 둘 이상일 때만 본다 — 하나짜리 계획은 아무 검사도 받지 않았고,
+        '가장 비슷한 에이전트' 오선택이 거기서 나왔다. 관문 실패는 계획을 막지 않는다."""
+        if not self.fit_gate_enabled():
+            return plan_data
+        try:
+            _descs = {e.agent_id: (e.description or "") for e in self.registry.get_available_agents()}
+
+            async def _gate_llm(p: str) -> str:
+                return await self._call_llm(p)
+
+            async def _replan(forbidden: str) -> Dict[str, Any]:
+                return self._parse_llm_response(await self._call_llm(
+                    prompt
+                    + f"\n\n[제약] {forbidden} 는 설명상 이 요청을 수행할 수 없다 (입력·출력·방향이 다르다). "
+                    + "절대 사용하지 마라. 이 요청을 실제로 수행할 수 있는 에이전트로 계획하고, "
+                    + "그런 에이전트가 없으면 capability_gap 을 선언하라."))
+
+            plan_data, _verdict = await enforce_fit_gate(
+                query, plan_data, _descs, _gate_llm, _replan, self.FIT_GATE_EXEMPT)
+            if _verdict:
+                logger.info(f"[QueryPlanner] FitGate: {_verdict}")
+        except Exception as _fe:
+            logger.warning(f"[QueryPlanner] FitGate 오류 (계획 계속): {_fe}")
+        return plan_data
+
+    #: gap 을 선언하기 전에 물어볼 범용 에이전트 — 답이 글·숫자로 끝나는 요청을 스스로 푼다.
+    #: 좁은 전문 에이전트 옆 질문 22개 중 21개를 맞혔다 (실측 2026-11-19).
+    GAP_ABSORB_AGENTS = ("calculator_agent", "llm_search_agent")
+
+    @staticmethod
+    def gap_absorb_enabled() -> bool:
+        """끄기: LOGOS_PLAN_GAP_ABSORB=false (값으로 판정 — 존재 여부가 아니다)."""
+        return os.environ.get("LOGOS_PLAN_GAP_ABSORB", "true").strip().lower() not in ("0", "false", "no", "off")
+
+    async def _apply_gap_absorption(self, query: str, plan_data: Dict[str, Any]) -> Dict[str, Any]:
+        """gap 을 선언하기 전에 범용 에이전트가 답할 수 있는지 한 번 묻는다 (2026-11-19).
+        gap 은 새 에이전트를 만드는 길인데, 좁은 에이전트 옆 질문의 31% 가 풀 수 있는 에이전트를 두고
+        gap 으로 끝났다. 명시적 생성 요청은 묻지 않는다 — 사용자가 만들라고 한 것이다. 실패는 gap 을 그대로 둔다."""
+        if not self.gap_absorb_enabled() or self._explicit_gap(query):
+            return plan_data
+        try:
+            general = {a: (self.registry.get_agent(a).description or "")
+                       for a in self.GAP_ABSORB_AGENTS if self.registry.has_agent(a)}
+
+            async def _gate_llm(p: str) -> str:
+                return await self._call_llm(p)
+
+            plan_data, _took = await absorb_gap_with_general_agent(query, plan_data, general, _gate_llm)
+            if _took:
+                logger.info(f"[QueryPlanner] GapAbsorb: gap → {_took}")
+        except Exception as _ae:
+            logger.warning(f"[QueryPlanner] GapAbsorb 오류 (계획 계속): {_ae}")
         return plan_data
 
     def _explicit_gap(self, query: str) -> Optional[Dict[str, Any]]:
@@ -410,6 +514,19 @@ class QueryPlanner(_SDKQueryPlanner):
         except Exception as e:
             logger.warning(f"[QueryPlanner] Failed to store feedback: {e}")
 
+    def _agents_context(self) -> str:
+        """레지스트리가 줄인 형태를 모르면(다른 구현·옛 SDK) 전체 형태로 받는다 — 모르는 인자를 넘겨 계획 자체를 죽이지 않는다."""
+        build = self.registry.build_prompt_context
+        if self.COMPACT_AGENT_LISTING:
+            import inspect
+            try:
+                params = inspect.signature(build).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "compact" in params or any(p.kind is p.VAR_KEYWORD for p in params.values()):
+                return build(include_schema=True, compact=True)
+        return build(include_schema=True)
+
     def _build_planning_prompt(
         self,
         query: str,
@@ -420,7 +537,7 @@ class QueryPlanner(_SDKQueryPlanner):
         """Build the complete prompt for the LLM"""
 
         # Get agent information from registry
-        agents_context = self.registry.build_prompt_context(include_schema=True)
+        agents_context = self._agents_context()
 
         # Build GNN+RL recommendation section
         gnn_rl_section = ""
@@ -903,14 +1020,17 @@ JSON 외에 다른 텍스트는 포함하지 마세요.
             try:
                 # 동기 API 를 스레드로 — 그대로 부르면 호출 내내 이벤트 루프가 멈춘다
                 # (실측 0.92s 정지). logos_api 는 루프 하나로 모든 사용자를 처리한다.
+                started = time.time()
                 response = await asyncio.to_thread(
                     self.client.models.generate_content,
                     model=self.MODEL,
                     config=config,
                     contents=prompt,
                 )
+                report_planner_usage(self.MODEL, prompt, (time.time() - started) * 1000, response=response)
                 return response.text
             except Exception as e:
+                report_planner_usage(self.MODEL, prompt, (time.time() - started) * 1000, error=e)
                 last_error = e
                 msg = str(e)
                 if not any(m in msg for m in self._TRANSIENT_MARKERS):

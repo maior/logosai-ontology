@@ -127,6 +127,27 @@ class SchemaDeclStore(_Db):
                 description TEXT NOT NULL DEFAULT '',
                 deprecated INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (namespace, type))""")
+            # 클래스(2026-10-17): 부모 + 프로퍼티 스키마. 옛 파일에는 열을 덧붙인다
+            cols = {r["name"] for r in c.execute("PRAGMA table_info(type_decl)")}
+            if "parent" not in cols:
+                c.execute("ALTER TABLE type_decl ADD COLUMN parent TEXT NOT NULL DEFAULT ''")
+            if "properties" not in cols:
+                c.execute("ALTER TABLE type_decl ADD COLUMN properties TEXT NOT NULL DEFAULT '{}'")
+            c.execute("""CREATE TABLE IF NOT EXISTS action_decl (
+                namespace TEXT NOT NULL, name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '', affects TEXT NOT NULL DEFAULT '[]',
+                params TEXT NOT NULL DEFAULT '{}', PRIMARY KEY (namespace, name))""")
+            c.execute("""CREATE TABLE IF NOT EXISTS function_decl (
+                namespace TEXT NOT NULL, name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '', input_type TEXT NOT NULL DEFAULT '',
+                output TEXT NOT NULL DEFAULT '{}', version TEXT NOT NULL DEFAULT '1',
+                PRIMARY KEY (namespace, name))""")
+            c.execute("""CREATE TABLE IF NOT EXISTS action_log (
+                id TEXT PRIMARY KEY, namespace TEXT NOT NULL, action TEXT NOT NULL,
+                actor TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, params TEXT NOT NULL DEFAULT '{}',
+                touched TEXT NOT NULL DEFAULT '[]', errors TEXT NOT NULL DEFAULT '[]',
+                edits INTEGER NOT NULL DEFAULT 0, at TEXT NOT NULL)""")
+            c.execute("CREATE INDEX IF NOT EXISTS action_log_ns_at ON action_log (namespace, at)")
 
     def predicates(self, namespace: str) -> Dict[str, Dict[str, Any]]:
         with self._conn() as c:
@@ -153,16 +174,100 @@ class SchemaDeclStore(_Db):
                 "SELECT * FROM type_decl WHERE namespace = ?",
                 (namespace,)).fetchall()
         return {r["type"]: {"description": r["description"],
-                            "deprecated": bool(r["deprecated"])} for r in rows}
+                            "deprecated": bool(r["deprecated"]),
+                            "parent": r["parent"], "properties": json.loads(r["properties"] or "{}")}
+                for r in rows}
 
     def set_type(self, namespace: str, type_: str, description: str = "",
-                 deprecated: bool = False) -> None:
+                 deprecated: bool = False, parent: Optional[str] = None,
+                 properties: Optional[Dict[str, Any]] = None) -> None:
+        """parent·properties 가 None 이면 기존 값을 유지한다 (설명만 바꾸는 옛 호출부 호환)."""
+        cur = self.types(namespace).get(type_) or {}
+        par = cur.get("parent", "") if parent is None else parent
+        props = cur.get("properties", {}) if properties is None else properties
         with self._conn() as c:
             c.execute(
-                "INSERT INTO type_decl VALUES (?, ?, ?, ?) "
+                "INSERT INTO type_decl (namespace, type, description, deprecated, parent, properties) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(namespace, type) DO UPDATE SET "
-                "description = excluded.description, deprecated = excluded.deprecated",
-                (namespace, type_, description or "", 1 if deprecated else 0))
+                "description = excluded.description, deprecated = excluded.deprecated, "
+                "parent = excluded.parent, properties = excluded.properties",
+                (namespace, type_, description or "", 1 if deprecated else 0, par or "",
+                 json.dumps(props, ensure_ascii=False)))
+
+    # ── 액션·함수 선언 + 액션 실행 기록 ─────────────────────────────
+    def actions(self, namespace: str) -> Dict[str, Dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM action_decl WHERE namespace = ?", (namespace,)).fetchall()
+        return {r["name"]: {"name": r["name"], "description": r["description"],
+                            "affects": json.loads(r["affects"]), "params": json.loads(r["params"])}
+                for r in rows}
+
+    def set_action(self, namespace: str, name: str, description: str, affects: List[str],
+                   params: Dict[str, Any]) -> None:
+        with self._conn() as c:
+            c.execute("INSERT INTO action_decl VALUES (?, ?, ?, ?, ?) ON CONFLICT(namespace, name) DO UPDATE SET "
+                      "description = excluded.description, affects = excluded.affects, params = excluded.params",
+                      (namespace, name, description or "", json.dumps(affects or [], ensure_ascii=False),
+                       json.dumps(params or {}, ensure_ascii=False)))
+
+    def functions(self, namespace: str) -> Dict[str, Dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM function_decl WHERE namespace = ?", (namespace,)).fetchall()
+        return {r["name"]: {"name": r["name"], "description": r["description"], "input_type": r["input_type"],
+                            "output": json.loads(r["output"]), "version": r["version"]} for r in rows}
+
+    def set_function(self, namespace: str, name: str, description: str, input_type: str,
+                     output: Dict[str, Any], version: str) -> None:
+        with self._conn() as c:
+            c.execute("INSERT INTO function_decl VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(namespace, name) DO UPDATE SET "
+                      "description = excluded.description, input_type = excluded.input_type, "
+                      "output = excluded.output, version = excluded.version",
+                      (namespace, name, description or "", input_type or "",
+                       json.dumps(output or {}, ensure_ascii=False), str(version or "1")))
+
+    def log_action(self, entry: Dict[str, Any]) -> None:
+        with self._conn() as c:
+            c.execute("INSERT INTO action_log VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                      (entry["id"], entry["namespace"], entry["action"], entry.get("actor", ""), entry["status"],
+                       json.dumps(entry.get("params") or {}, ensure_ascii=False),
+                       json.dumps(entry.get("touched") or [], ensure_ascii=False),
+                       json.dumps(entry.get("errors") or [], ensure_ascii=False),
+                       int(entry.get("edits") or 0), entry["at"]))
+
+    @staticmethod
+    def _log_where(namespace: str, node_id: Optional[str], action: Optional[str]):
+        q, args = " FROM action_log WHERE namespace = ?", [namespace]
+        if action:
+            q += " AND action = ?"
+            args.append(action)
+        if node_id:                                   # touched 는 JSON 배열 — 정확한 원소 일치
+            q += " AND EXISTS (SELECT 1 FROM json_each(action_log.touched) WHERE value = ?)"
+            args.append(node_id)
+        return q, args
+
+    def action_log_count(self, namespace: str, node_id: Optional[str] = None, action: Optional[str] = None) -> int:
+        where, args = self._log_where(namespace, node_id, action)
+        with self._conn() as c:
+            return int(c.execute("SELECT COUNT(*)" + where, args).fetchone()[0])
+
+    def action_log(self, namespace: str, node_id: Optional[str] = None, action: Optional[str] = None,
+                   limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
+        """최신순. offset 으로 창 밖(1000 넘는 이력)을 넘겨 읽는다 — 기록은 덧붙이기만 하므로 순서가 안정적이다."""
+        where, args = self._log_where(namespace, node_id, action)
+        q = "SELECT *" + where + " ORDER BY at DESC, rowid DESC LIMIT ? OFFSET ?"
+        args += [int(limit), max(0, int(offset))]
+        with self._conn() as c:
+            rows = c.execute(q, args).fetchall()
+        return [{"id": r["id"], "action": r["action"], "actor": r["actor"], "status": r["status"],
+                 "params": json.loads(r["params"]), "touched": json.loads(r["touched"]),
+                 "errors": json.loads(r["errors"]), "edits": r["edits"], "at": r["at"]} for r in rows]
+
+    def action_runs(self, namespace: str) -> Dict[str, Dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute("SELECT action, COUNT(*) n, MAX(at) last FROM action_log "
+                             "WHERE namespace = ? AND status = 'applied' GROUP BY action", (namespace,)).fetchall()
+        return {r["action"]: {"runs": r["n"], "last_at": r["last"]} for r in rows}
 
     def rename_type(self, namespace: str, old: str, new: str) -> None:
         """타입 개명 시 선언도 따라간다 (없으면 무해)."""
@@ -177,3 +282,5 @@ class SchemaDeclStore(_Db):
         with self._conn() as c:
             c.execute("DELETE FROM predicate_decl WHERE namespace = ?", (namespace,))
             c.execute("DELETE FROM type_decl WHERE namespace = ?", (namespace,))
+            for table in ("action_decl", "function_decl", "action_log"):
+                c.execute(f"DELETE FROM {table} WHERE namespace = ?", (namespace,))

@@ -98,6 +98,8 @@ ehthumbs.db
 # KG checkpoints and selector stats (runtime data, not tracked)
 data/*.json
 data/*.pkl
+# 벡터 캐시(npy) — 2026-11-25 부터 빌드가 스스로 저장한다. 실데이터 임베딩이라 공개 저장소에 올리지 않는다
+data/*.npy
 # 청크·골든셋·검수 이벤트 로그도 같은 런타임 데이터다 (.json 만 막혀 있어
 # chunks_*.jsonl / goldenset_*.jsonl / reviews_*.jsonl 가 추적 후보로 올라왔다)
 data/*.jsonl

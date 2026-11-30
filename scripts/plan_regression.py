@@ -3,6 +3,7 @@
 
   python scripts/plan_regression.py record  [-n 8] [--with-selector] [--concurrency 4]
   python scripts/plan_regression.py compare [-n 5] [--with-selector] [--concurrency 4]
+  python scripts/plan_regression.py score   [기준선 파일 ...]   # 정답 기준(scenarios.json 의 expect)으로 채점
 
 조건을 고정하는 이유: 레지스트리가 바뀌면(에이전트 추가·설명 수정) 계획도 바뀐다 —
 그건 플래너 회귀가 아니다. 그래서 레지스트리는 스냅샷 파일(운영 계획 출처인 logos_api
@@ -32,6 +33,7 @@ HERE = Path(__file__).resolve().parent / "plan_regression"
 SCENARIOS = HERE / "scenarios.json"
 SNAPSHOT = HERE / "registry_snapshot.json"
 BASELINE = HERE / "baseline.json"
+USAGE_LOG = HERE.parents[1] / "logs" / "plan_regression_usage.jsonl"   # logs/ 는 git 밖이다
 
 
 def _registry(agents):
@@ -53,8 +55,10 @@ def _registry(agents):
 async def _run(runs: int, with_selector: bool, concurrency: int, only=None):
     from ontology.orchestrator import QueryPlanner
     from ontology.orchestrator.plan_regression import (
-        at_level, plan_shape, registry_fingerprint, summarize,
+        at_level, plan_shape, registry_fingerprint, summarize, usage_summary, validated_shape,
     )
+    from logosai.utils.llm_client import LLMClient
+    from logosai.orchestration.plan_validator import PlanValidator
 
     agents = json.loads(SNAPSHOT.read_text(encoding="utf-8"))["agents"]
     scenarios = json.loads(SCENARIOS.read_text(encoding="utf-8"))["scenarios"]
@@ -67,12 +71,34 @@ async def _run(runs: int, with_selector: bool, concurrency: int, only=None):
     async def once(query):
         async with gate:
             try:
-                return plan_shape(await QueryPlanner(registry=registry).create_plan(query, {}))
+                plan = await QueryPlanner(registry=registry).create_plan(query, {})
+                # 운영(workflow_orchestrator)과 같이 검증기까지 — 거절되는 계획은 실행되지 않는다
+                return validated_shape(plan, (await PlanValidator(registry).validate(plan)).errors)
             except Exception as e:   # noqa: BLE001 — 예외도 계획의 한 모양으로 기록한다
                 return plan_shape(e)
 
+    # 이 측정이 쓴 모델 호출을 센다 — Pulse 전송을 끄고 도므로 여기서 안 세면 어디에도 안 남는다
+    # (2026-11-18: 전체 측정 한 번이 계획 약 300회 · 수백만 토큰인데 기록이 없었다)
+    calls: list = []
+    previous, LLMClient._metrics_callback = LLMClient._metrics_callback, calls.append
+    print(f"시나리오 {len(scenarios)}개 × {runs}회 = 계획 {len(scenarios) * runs}회 이상의 모델 호출 "
+          f"(관문·비평 호출은 별도)", flush=True)
     started = time.time()
-    shapes = await asyncio.gather(*[once(s["query"]) for s in scenarios for _ in range(runs)])
+    try:
+        shapes = await asyncio.gather(*[once(s["query"]) for s in scenarios for _ in range(runs)])
+    finally:
+        LLMClient._metrics_callback = previous
+    usage = usage_summary(calls)
+    try:
+        USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with USAGE_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                "scenarios": len(scenarios), "runs": runs, "selector": with_selector,
+                                "model": QueryPlanner.MODEL, **usage}, ensure_ascii=False) + "\n")
+    except OSError as e:
+        print(f"사용량 기록 실패: {e}", flush=True)
+    print(f"모델 호출 {usage['calls']}회(실패 {usage['failed']}) · 입력 {usage['input_tokens']:,} 토큰 · "
+          f"출력 {usage['output_tokens']:,} 토큰 → {USAGE_LOG}", flush=True)
     out, i = {}, 0
     for s in scenarios:
         raw = shapes[i:i + runs]
@@ -86,13 +112,15 @@ async def _run(runs: int, with_selector: bool, concurrency: int, only=None):
                    "temperature": QueryPlanner.TEMPERATURE},
         "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "elapsed_s": round(time.time() - started, 1),
+        "usage": usage,
         "scenarios": out,
     }
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=("record", "compare"))
+    ap.add_argument("mode", choices=("record", "compare", "score"))
+    ap.add_argument("files", nargs="*", type=Path, help="score: 채점할 기준선 파일들 (없으면 현재 기준선)")
     ap.add_argument("-n", "--runs", type=int, default=None,
                     help="반복 횟수 (기본: record 8, compare 5)")
     ap.add_argument("--with-selector", action="store_true")
@@ -100,6 +128,21 @@ def main():
     ap.add_argument("--only", nargs="*")
     ap.add_argument("--out", type=Path, help="compare 결과를 저장할 경로")
     args = ap.parse_args()
+
+    if args.mode == "score":                     # LLM 을 부르지 않는다 — 기록된 실행 분포를 정답 기준으로 센다
+        from ontology.orchestrator.plan_regression import score
+        expects = {s["id"]: s["expect"] for s in json.loads(SCENARIOS.read_text(encoding="utf-8"))["scenarios"]
+                   if s.get("expect")}
+        results = [(f, score(json.loads(f.read_text(encoding="utf-8"))["scenarios"], expects))
+                   for f in (args.files or [BASELINE])]
+        for sid in expects:
+            cells = [r["scenarios"].get(sid) for _, r in results]
+            if len({(c or {}).get("ok") for c in cells}) > 1 or any(c and c["ok"] < c["n"] for c in cells):
+                print(f"{sid:4} " + "   ".join(f"{c['ok']}/{c['n']}" if c else "-" for c in cells))
+        for f, r in results:
+            print(f"{r['ok']}/{r['n']} ({r['ok'] / max(r['n'], 1):.1%})  {f.name}"
+                  + (f"  기준 없음: {r['unjudged']}" if r["unjudged"] else ""))
+        return 0
 
     runs = args.runs or (8 if args.mode == "record" else 5)
     result = asyncio.run(_run(runs, args.with_selector, args.concurrency, args.only))

@@ -1,6 +1,6 @@
 [project]
 name = "logosai-ontology"
-version = "2.0.2"
+version = "2.0.3"
 description = "Knowledge-driven multi-agent orchestration with LLM-powered query analysis and intelligent agent selection"
 readme = "README.md"
 license = {text = "MIT"}
@@ -60,7 +60,7 @@ server = ["fastapi>=0.110", "uvicorn[standard]>=0.29", "python-multipart>=0.0.9"
 # ontology.orchestrator 도 이 extra 가 필요하다 — 실행부 8개가 logosai.orchestration 으로
 # 옮겨졌고 옛 경로는 그 별칭이다 (2026-10-04). 하한 0.14.0 = logosai.orchestration 이
 # 처음 들어간 릴리스 (0.13.0 이하엔 그 패키지가 없다).
-logosai = ["logosai>=0.14.0"]
+logosai = ["logosai>=0.17.1"]
 all = [
     "google-genai>=1.0.0",
     "sentence-transformers>=2.2.0",
@@ -71,7 +71,7 @@ all = [
     "fastapi>=0.110",
     "uvicorn[standard]>=0.29",
     "python-multipart>=0.0.9",
-    "logosai>=0.14.0",
+    "logosai>=0.17.1",
 ]
 
 [project.urls]

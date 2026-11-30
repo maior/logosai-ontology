@@ -76,7 +76,7 @@ class TestRegistryIntegrity:
         assert not broken, "표가 없는/못 도는 스크립트를 가리킨다:\n" + "\n".join(broken)
 
     def test_ports_are_unique(self):
-        ports = [e[1] for e in _entries()]
+        ports = [e[1] for e in _entries() if e[1] != "-"]      # 포트 없는 상주 프로세스는 박동으로 판정한다
         dupes = {p for p in ports if ports.count(p) > 1}
         assert not dupes, f"포트 중복 — 상태 판정이 서로를 가린다: {dupes}"
 

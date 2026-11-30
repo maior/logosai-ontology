@@ -38,6 +38,11 @@ from ..core.graph_health import DEFAULT_MIN_CHUNK_LEN as COVERAGE_MIN_LEN  # noq
 PROTECTED_NAMESPACES = {"default"}
 
 
+# 액션 적용 중이면 PG 쓰기를 모아 두었다가 끝에서 한 번에 (_pg_flush) — None 이면 즉시 쓴다
+from contextvars import ContextVar as _ContextVar
+_PG_DEFER: _ContextVar = _ContextVar("ontology_pg_defer", default=None)
+
+
 class OntologyBuilderService:
     # 근사 카운트 상한 — 목록 스캔이 이 개수에 닿으면 멈추고 total 을 "N+" 로
     # 보고한다. 초대형 그래프에서 전체 노드 스캔을 피하는 장치.
@@ -268,7 +273,7 @@ class OntologyBuilderService:
                 if text_builder.chunk_store is not None:
                     text_builder.chunk_store.save_to_disk()
 
-            self._mirror_to_pg(namespace)   # 축 5 P2 — best-effort dual-write
+            self._mirror_to_durable(namespace)   # 축 5 — best-effort (PG 또는 SQLite)
             job["progress"] = {"stage": "indexing"}
             idx = self.index_namespace(namespace)   # ES 노드 + 청크 벡터(업로드→검색가능)
             job["report"] = {"namespace": namespace, "files": outcomes,
@@ -539,7 +544,7 @@ class OntologyBuilderService:
                 auto_save=save,
             )
             report = await builder.build_from_folder(self.dataset_path(dataset_id))
-            self._mirror_to_pg(namespace)   # 축 5 P2 — best-effort dual-write
+            self._mirror_to_durable(namespace)   # 축 5 — best-effort (PG 또는 SQLite)
             job["progress"] = {"stage": "indexing"}
             self.index_namespace(namespace)   # ES 노드 + 청크 벡터(업로드→검색가능)
             job["report"] = asdict(report)
@@ -578,25 +583,40 @@ class OntologyBuilderService:
             "sample_nodes": sample_nodes,
         }
 
-    def get_graph_data(self, namespace: str, limit: int = 300) -> Dict[str, Any]:
-        """Full nodes+links payload for frontend visualization."""
+    def get_graph_data(self, namespace: str, limit: int = 300,
+                       include_attrs: bool = False, offset: int = 0,
+                       node_types: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Full nodes+links payload for frontend visualization.
+
+        include_attrs: 노드 속성까지 한 번에 싣는다(2026-10-17, LogosWorks 대시보드). 노드마다
+        상세를 따로 부르면 100개에 25초가 걸렸다. 기본은 꺼짐 — 기존 소비자는 가볍게 받는다.
+        `_` 로 시작하는 내부 키는 내보내지 않는다.
+        """
         from ..engines.knowledge_graph_clean import get_knowledge_graph_engine
         graph = get_knowledge_graph_engine(namespace).graph
 
-        node_ids = list(graph.nodes())[:limit]
+        # offset·node_types (2026-10-31, PRJ-0040): 2011 노드 그래프가 limit 상한 2000 에서 말없이 잘렸다.
+        # total 은 거른 뒤 전체 수 — 소비자가 잘림을 알 수 있다. 순서는 그래프 삽입 순서(페이지가 겹치지 않는다).
+        all_ids = list(graph.nodes())
+        if node_types:
+            wanted = set(node_types)
+            all_ids = [n for n in all_ids if graph.nodes[n].get("type", "") in wanted]
+        node_ids = all_ids[offset:offset + limit]
         allowed = set(node_ids)
-        nodes = [
-            {"id": nid, "type": graph.nodes[nid].get("type", ""),
-             "name": graph.nodes[nid].get("name", nid),
-             "source": graph.nodes[nid].get("source", "")}
-            for nid in node_ids
-        ]
+        nodes = []
+        for nid in node_ids:
+            data = graph.nodes[nid]
+            item = {"id": nid, "type": data.get("type", ""),
+                    "name": data.get("name", nid), "source": data.get("source", "")}
+            if include_attrs:
+                item["attrs"] = {k: v for k, v in data.items() if not str(k).startswith("_")}
+            nodes.append(item)
         links = [
             {"source": s, "target": t, "predicate": attrs.get("predicate", "")}
             for s, t, attrs in graph.edges(data=True)
             if s in allowed and t in allowed
         ]
-        return {"namespace": namespace, "nodes": nodes, "links": links}
+        return {"namespace": namespace, "total": len(all_ids), "offset": offset, "nodes": nodes, "links": links}
 
     def list_namespaces(self) -> List[Dict[str, Any]]:
         """디스크 체크포인트 + 현재 로드된 인스턴스의 네임스페이스 목록."""
@@ -3250,11 +3270,41 @@ class OntologyBuilderService:
         from ..core.graph_store import create_graph_store
         return create_graph_store(namespace, count_cap=self.COUNT_CAP)
 
+    def _pg_flush(self, namespace: str, fns) -> None:
+        """액션 묶음의 PG 쓰기를 한 번에 — 가용성 확인 1회, 연결 1개 (_pg_apply 와 같은 라우팅)."""
+        if not fns:
+            return
+        try:
+            from ..core import graph_store, pg
+            if graph_store.aicoach_source(namespace):
+                store = graph_store.create_graph_store(namespace)
+                for fn in fns:
+                    fn(store)
+            elif graph_store.pg_backed(namespace) and pg.available():
+                store = graph_store.PostgresGraphStore(namespace, pg.get_schema())
+                with pg.shared():
+                    for fn in fns:
+                        fn(store)
+            elif graph_store.pg_backed(namespace):     # 2026-11-25: 종전엔 아무 말 없이 빠졌다
+                logger.error(f"❌ PG 이중기록 건너뜀({namespace}, 액션 묶음 {len(fns)}건) — PG 접속 불가. "
+                             "이 쓰기는 메모리(KG)에만 있고 PG 에서 읽는 요청은 못 본다")
+            elif graph_store.sqlite_backed(namespace):
+                store = graph_store.get_sqlite_store()
+                if store is not None:
+                    for fn in fns:
+                        fn(store)
+        except Exception as e:
+            logger.error(f"❌ PG 이중기록 실패({namespace}, 액션 묶음 {len(fns)}건) — PG 가 KG 와 어긋날 수 있음: {e}")
+
     def _pg_apply(self, namespace: str, fn) -> None:
         """수동 변경(P4-b)을 PG(진실)에도 이중기록. PG-backed 이고 접속 가능할
         때만 — 읽기가 PG 에서 오므로 create/delete/rename 이 PG 에 반영돼야
         일관적이다. PG 불가 시 그 네임스페이스는 memory 로 degrade(읽기도 KG)
         되므로 KG 변경만으로 일관. 실패는 ERROR 로 남긴다(KG↔PG 어긋남 신호)."""
+        deferred = _PG_DEFER.get()
+        if deferred is not None:                 # 액션 적용 중 — 끝에서 한 번에 (_pg_flush)
+            deferred.append(fn)
+            return
         try:
             from ..core import graph_store, pg
             if graph_store.aicoach_source(namespace):
@@ -3264,16 +3314,36 @@ class OntologyBuilderService:
                 fn(graph_store.create_graph_store(namespace))
             elif graph_store.pg_backed(namespace) and pg.available():
                 fn(graph_store.PostgresGraphStore(namespace, pg.get_schema()))
+            elif graph_store.pg_backed(namespace):     # 2026-11-25: 종전엔 아무 말 없이 빠졌다
+                logger.error(f"❌ PG 이중기록 건너뜀({namespace}) — PG 접속 불가. "
+                             "이 쓰기는 메모리(KG)에만 있고 PG 에서 읽는 요청은 못 본다")
+            elif graph_store.sqlite_backed(namespace):
+                # 온프레미스 SQLite — 같은 쓰기 프리미티브(upsert/delete/…)를 가진다.
+                # 저장(save_to_disk)도 증분 미러하지만, 체크포인트를 쓰지 않는
+                # 쓰기(네임스페이스 삭제)는 여기로만 닿는다.
+                store = graph_store.get_sqlite_store()
+                if store is not None:
+                    fn(store)
         except Exception as e:
             logger.error(f"❌ PG 이중기록 실패({namespace}) — PG 가 KG 와 어긋날 수 있음: {e}")
 
-    def _mirror_to_pg(self, namespace: str) -> None:
-        """빌드/인제스트 성공 후 백엔드 미러(축 5, P2 PG + P3 ES) — **best-effort**.
+    def _mirror_to_durable(self, namespace: str) -> None:
+        """빌드/인제스트 성공 후 내구 저장소 미러 — **best-effort**.
 
-        PG 대상 네임스페이스(허용목록/전역)이고 접속 가능할 때만 PG(진실)에
-        미러하고, 이어서 ES 객체 인덱스(검색·파셋 투영)에도 투영한다. 어느
-        미러 실패도 절대 빌드를 깨뜨리지 않는다(WARNING 만)."""
+        PG 대상(허용목록/전역)이면 PG 로(종전 동작 그대로), sqlite 선택이면
+        SQLite 로 증분 미러한다. 어느 미러 실패도 절대 빌드를 깨뜨리지 않는다
+        (WARNING 만)."""
         from ..core import graph_store, pg
+        if graph_store.sqlite_backed(namespace):
+            from ..engines.knowledge_graph_clean import get_knowledge_graph_engine
+            try:
+                store = graph_store.get_sqlite_store()
+                if store is not None:
+                    store.sync_from_graph(namespace,
+                                          get_knowledge_graph_engine(namespace).graph)
+            except Exception as e:
+                logger.warning(f"⚠️ SQLite 미러 실패(무시, 빌드는 성공): {namespace} — {e}")
+            return
         if not graph_store.pg_backed(namespace):
             return
         from ..engines.knowledge_graph_clean import get_knowledge_graph_engine
@@ -3286,6 +3356,9 @@ class OntologyBuilderService:
             logger.warning(f"⚠️ PG 미러 실패(무시, 빌드는 성공): {namespace} — {e}")
         # ES 투영은 PG 게이트와 무관하다 — _index_namespace 로 이관(신규
         # 네임스페이스도 검색 인덱스를 갖도록). 여기선 PG(진실)만 다룬다.
+
+    # 호환 이름 — 외부 호출부·테스트가 옛 이름을 쓴다.
+    _mirror_to_pg = _mirror_to_durable
 
     def index_namespace(self, namespace: str) -> Dict[str, Any]:
         """검색 인덱스 채우기 — ES 노드 인덱스 + 청크 벡터 인덱스. **best-effort**,
@@ -3841,6 +3914,9 @@ class OntologyBuilderService:
         self.saved_views.delete_namespace(namespace)
         self.schema_decl.delete_namespace(namespace)
         self.projects.delete(namespace)
+        # PG(진실)도 지운다 — 파일만 지우면 같은 이름 재생성 때 옛 그래프가 PG 에서 되살아난다
+        self._pg_apply(namespace, lambda st: st.delete_namespace(namespace)
+                       if hasattr(st, "delete_namespace") else None)
 
         get_review_store(ADMIN_AUDIT_NAMESPACE).record(
             action="namespace_deleted", node_id=f"namespace:{namespace}",
@@ -4306,22 +4382,231 @@ class OntologyBuilderService:
         return {"predicate": predicate, **after}
 
     def set_type_decl(self, namespace: str, type_: str, description: str = "",
-                      deprecated: bool = False, actor: str = "") -> Dict[str, Any]:
-        """타입 설명·deprecated 선언 — 감사 대상 (set_predicate_decl 과 같은 이유)."""
+                      deprecated: bool = False, actor: str = "",
+                      parent: Optional[str] = None,
+                      properties: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """클래스 선언 — 설명·deprecated + 부모·프로퍼티 스키마. 감사 대상.
+
+        parent·properties 가 None 이면 기존 값을 유지한다(설명만 바꾸는 호출 호환).
+        """
+        from ..core import ontology_model as om
         from ..core.review_store import get_review_store
         if not self._namespace_exists(namespace):
             return {"error": "namespace_not_found"}
         type_ = (type_ or "").strip()
         if not type_:
             return {"error": "invalid", "detail": "type required"}
-        before = self.schema_decl.types(namespace).get(type_)
+        types = self.schema_decl.types(namespace)
+        before = types.get(type_)
+        par = (before or {}).get("parent", "") if parent is None else (parent or "").strip()
+        props = (before or {}).get("properties", {}) if properties is None else properties
+        errs = om.validate_class_decl(types, type_, par, props)
+        if errs:
+            return {"error": "invalid", "detail": "; ".join(errs)}
         self.schema_decl.set_type(namespace, type_, description=description,
-                                  deprecated=deprecated)
-        after = {"description": description or "", "deprecated": bool(deprecated)}
+                                  deprecated=deprecated, parent=par, properties=props)
+        after = {"description": description or "", "deprecated": bool(deprecated),
+                 "parent": par, "properties": props}
         get_review_store(namespace).record(
             action="schema_type", node_id=f"type:{type_}",
             before=before, after=after, actor=actor or "admin")
         return {"type": type_, **after}
+
+    # ─── 액션 · 함수 (2026-10-17) ─────────────────────────────────────
+    # 액션 = 한 번에 할 수 있는 변경 묶음의 스키마. 로직(무엇을 바꿀지 계산)은 앱에 있고,
+    # 온톨로지는 선언·검사·원자적 적용·이력을 맡는다. 함수 = 입력 클래스 → 출력 프로퍼티.
+
+    def set_action_decl(self, namespace: str, name: str, description: str = "",
+                        affects: Optional[List[str]] = None, params: Optional[Dict[str, Any]] = None,
+                        actor: str = "") -> Dict[str, Any]:
+        from ..core import ontology_model as om
+        from ..core.review_store import get_review_store
+        if not self._namespace_exists(namespace):
+            return {"error": "namespace_not_found"}
+        name = (name or "").strip()
+        if not name:
+            return {"error": "invalid", "detail": "name required"}
+        types = self.schema_decl.types(namespace)
+        errs = [f"affects 의 {t} 가 선언되지 않았다" for t in (affects or []) if t not in types]
+        for p, spec in (params or {}).items():
+            errs += om._spec_errors(p, spec, types)
+        if errs:
+            return {"error": "invalid", "detail": "; ".join(errs)}
+        before = self.schema_decl.actions(namespace).get(name)
+        self.schema_decl.set_action(namespace, name, description, affects or [], params or {})
+        after = {"description": description or "", "affects": affects or [], "params": params or {}}
+        get_review_store(namespace).record(action="schema_action", node_id=f"action:{name}",
+                                           before=before, after=after, actor=actor or "admin")
+        return {"name": name, **after}
+
+    def set_function_decl(self, namespace: str, name: str, description: str = "",
+                          input_type: str = "", output: Optional[Dict[str, Any]] = None,
+                          version: str = "1", actor: str = "") -> Dict[str, Any]:
+        from ..core import ontology_model as om
+        from ..core.review_store import get_review_store
+        if not self._namespace_exists(namespace):
+            return {"error": "namespace_not_found"}
+        name = (name or "").strip()
+        output = output or {}
+        types = self.schema_decl.types(namespace)
+        errs = [] if name else ["name required"]
+        if input_type and input_type not in types:
+            errs.append(f"입력 클래스 {input_type} 가 선언되지 않았다")
+        if not output.get("property"):
+            errs.append("output.property 가 필요하다")
+        errs += om._spec_errors(output.get("property", "?"), output, types)
+        if errs:
+            return {"error": "invalid", "detail": "; ".join(errs)}
+        before = self.schema_decl.functions(namespace).get(name)
+        self.schema_decl.set_function(namespace, name, description, input_type, output, version)
+        after = {"description": description or "", "input_type": input_type, "output": output,
+                 "version": str(version)}
+        get_review_store(namespace).record(action="schema_function", node_id=f"function:{name}",
+                                           before=before, after=after, actor=actor or "admin")
+        return {"name": name, **after}
+
+    def get_model(self, namespace: str) -> Optional[Dict[str, Any]]:
+        """온톨로지 모델 한 번에 — 클래스(계층·상속 프로퍼티·인스턴스 수)·술어·액션(실행 수)·함수."""
+        from collections import Counter
+
+        from ..core import ontology_model as om
+        from ..engines.knowledge_graph_clean import get_knowledge_graph_engine
+        if not self._namespace_exists(namespace):
+            return None
+        graph = get_knowledge_graph_engine(namespace).graph
+        counts = Counter(a.get("type", "unknown") for _, a in graph.nodes(data=True))
+        types = self.schema_decl.types(namespace)
+        classes = {t: {**d, "ancestors": om.ancestors(types, t),
+                       "children": sorted(c for c, cd in types.items() if cd.get("parent") == t),
+                       "effective_properties": om.effective_properties(types, t),
+                       "count": counts.get(t, 0)} for t, d in types.items()}
+        runs = self.schema_decl.action_runs(namespace)
+        actions = {n: {**a, "runs": runs.get(n, {}).get("runs", 0), "last_at": runs.get(n, {}).get("last_at")}
+                   for n, a in self.schema_decl.actions(namespace).items()}
+        return {"namespace": namespace, "classes": classes,
+                "predicates": self.schema_decl.predicates(namespace),
+                "actions": actions, "functions": self.schema_decl.functions(namespace),
+                "undeclared_types": sorted(t for t in counts if t not in types)}
+
+    def get_action_log(self, namespace: str, node_id: Optional[str] = None,
+                       action: Optional[str] = None, limit: int = 100, offset: int = 0) -> Dict[str, Any]:
+        return {"namespace": namespace, "offset": offset,
+                "total": self.schema_decl.action_log_count(namespace, node_id=node_id, action=action),
+                "log": self.schema_decl.action_log(namespace, node_id=node_id, action=action, limit=limit,
+                                                   offset=offset)}
+
+    def apply_action(self, namespace: str, name: str, params: Optional[Dict[str, Any]] = None,
+                     edits: Optional[List[Dict[str, Any]]] = None, actor: str = "",
+                     dry_run: bool = False) -> Dict[str, Any]:
+        """액션 적용 — 파라미터와 묶음을 **전부** 검사한 뒤에만 쓴다. 디스크 저장은 한 번.
+
+        거부도 이력에 남는다(무엇을 하려다 왜 막혔나). 적용 도중 실패(검사 뒤 경합 등)는
+        status=partial 로 남기고 숨기지 않는다.
+        """
+        import uuid as _uuid
+        from datetime import datetime as _dt
+
+        from ..core import ontology_model as om
+        from ..core.review_store import CURRENT_REASON
+        from ..engines.knowledge_graph_clean import get_knowledge_graph_engine
+
+        if not self._namespace_exists(namespace):
+            return {"error": "namespace_not_found"}
+        decl = self.schema_decl.actions(namespace).get(name)
+        if decl is None:
+            return {"error": "action_not_found", "detail": name}
+        params, edits = params or {}, edits or []
+        engine = get_knowledge_graph_engine(namespace)
+        graph = engine.graph
+        types = self.schema_decl.types(namespace)
+        functions = self.schema_decl.functions(namespace)
+
+        class _Snap:
+            @staticmethod
+            def node(nid):
+                return dict(graph.nodes[nid]) if nid in graph else None
+
+            @staticmethod
+            def has_edge(s, p, t):
+                return any(a.get("predicate") == p for a in (graph.get_edge_data(s, t) or {}).values())
+
+        node_type = lambda nid: graph.nodes[nid].get("type") if nid in graph else None
+        errs = om.validate_params(decl, params, types=types, node_type=node_type)
+        edit_errs, touched = om.check_edits(edits, action=decl, types=types,
+                                            predicates=self.schema_decl.predicates(namespace),
+                                            functions=functions, snapshot=_Snap)
+        errs += edit_errs
+        action_id = f"A-{_dt.now():%Y%m%d%H%M%S}-{_uuid.uuid4().hex[:6]}"
+        entry = {"id": action_id, "namespace": namespace, "action": name, "actor": actor or "admin",
+                 "params": params, "touched": touched, "edits": len(edits), "at": _dt.now().isoformat()}
+        if errs:
+            if not dry_run:
+                self.schema_decl.log_action({**entry, "status": "rejected", "errors": errs})
+            return {"error": "action_invalid", "detail": {"action_id": action_id, "errors": errs}}
+        if dry_run:
+            return {"action_id": None, "dry_run": True, "touched": touched, "edits": len(edits)}
+
+        actor = actor or "admin"
+        token = CURRENT_REASON.set(f"action:{name}#{action_id}")
+        pg_ops: List[Any] = []
+        pg_token = _PG_DEFER.set(pg_ops)                       # PG 쓰기도 묶음 끝에서 한 번에
+        save = engine.save_to_disk
+        engine.save_to_disk = lambda *a, **k: None            # 묶음 동안 저장을 미룬다
+        applied, failure = 0, None
+        try:
+            for e in edits:
+                r = self._apply_edit(namespace, graph, e, functions, actor)
+                if isinstance(r, dict) and r.get("error"):
+                    failure = f"#{applied} {e.get('op')}: {r.get('error')} {r.get('detail', '')}".strip()
+                    break
+                applied += 1
+        finally:
+            engine.save_to_disk = save
+            CURRENT_REASON.reset(token)
+            _PG_DEFER.reset(pg_token)
+            save()
+            self._pg_flush(namespace, pg_ops)
+        status = "applied" if failure is None else "partial"
+        self.schema_decl.log_action({**entry, "status": status, "errors": [failure] if failure else []})
+        out = {"action_id": action_id, "status": status, "applied": applied, "touched": touched}
+        if failure:
+            out["error_detail"] = failure
+        return out
+
+    def _apply_edit(self, namespace, graph, e, functions, actor):
+        from datetime import datetime as _dt
+        op = e["op"]
+        if op in ("create", "upsert"):
+            nid = f"{e['type']}:{e['name'].strip()}"
+            attrs = dict(e.get("attrs") or {})
+            if nid in graph and op == "upsert":
+                cur = graph.nodes[nid]
+                changed = {k: v for k, v in attrs.items() if cur.get(k) != v}
+                if e.get("definition") and cur.get("definition") != e["definition"]:
+                    changed["definition"] = e["definition"]
+                return self.update_node(namespace, nid, changed, actor=actor) if changed else None
+            return self.create_node(namespace, e["type"], e["name"].strip(), definition=e.get("definition", ""),
+                                    attrs=attrs, actor=actor)
+        if op == "update":
+            return self.update_node(namespace, e["node_id"], e["set"], actor=actor) if e.get("set") else None
+        if op == "link":
+            existing = graph.get_edge_data(e["source"], e["target"]) or {}
+            if any(a.get("predicate") == e["predicate"] for a in existing.values()):
+                return None
+            return self.add_edge(namespace, e["source"], e["predicate"], e["target"], actor=actor)
+        if op == "unlink":
+            existing = graph.get_edge_data(e["source"], e["target"]) or {}
+            if not any(a.get("predicate") == e["predicate"] for a in existing.values()):
+                return None
+            return self.remove_edge(namespace, e["source"], e["predicate"], e["target"], actor=actor)
+        if op == "derive":
+            fn = functions[e["function"]]
+            prop = fn["output"]["property"]
+            derived = dict(graph.nodes[e["node_id"]].get("derived_from") or {})
+            derived[prop] = {"function": e["function"], "version": fn.get("version", "1"),
+                             "at": _dt.now().isoformat(timespec="seconds")}
+            return self.update_node(namespace, e["node_id"], {prop: e["value"], "derived_from": derived}, actor=actor)
+        return {"error": "invalid", "detail": op}
 
     # ─── Admin: 스키마 (TBox — 클래스 · 술어 · is_a 계층) ────────────
 
@@ -4491,6 +4776,22 @@ class OntologyBuilderService:
             namespace, predicate=predicate, source_type=source_type,
             target_type=target_type)
 
+    def get_graph_edges(self, namespace: str, predicate: Optional[str] = None,
+                        source_type: Optional[str] = None,
+                        target_type: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """list_edges 와 같은 계약을 메모리 그래프에서 — /data(get_graph_data)와 같은 원천·같은 그래프 차선.
+
+        2026-11-25: /edges 가 원격 PG JOIN(18,321행)을 한 줄 읽기 차선에서 돌아 검색·임베딩 뒤에 줄을 섰다(3~30초).
+        LogosWorks 의 전체 그래프 읽기는 /data 쪽들(메모리, 0.1초) + /edges 라 늘 /edges 만큼 느렸고, 쓰기마다 그래프를
+        새로 읽는 에이전트 25개가 겹치자 서버가 CPU 600% 로 밀렸다. 메모리 그래프와 PG 는 쓰기마다 같이 갱신된다
+        (같은 날 노드·엣지·속성 전수 대조로 일치 확인). 두 저장소의 list_edges 는 정렬까지 같은 계약이다."""
+        if not self._namespace_exists(namespace):
+            return None
+        from ..core.graph_store import InMemoryGraphStore
+        from ..engines.knowledge_graph_clean import get_knowledge_graph_engine
+        return InMemoryGraphStore(get_knowledge_graph_engine(namespace).graph, self.COUNT_CAP).list_edges(
+            namespace, predicate=predicate, source_type=source_type, target_type=target_type)
+
     def list_neighbors(self, namespace: str, node_id: str,
                        limit: int = 60) -> Optional[Dict[str, Any]]:
         """앵커 노드의 이웃 서브그래프 — 3D '앵커→이웃 확장'의 기반 원시연산.
@@ -4560,7 +4861,90 @@ class OntologyBuilderService:
                        after=dict(node_attrs), actor=actor or "admin")
         self._pg_apply(namespace, lambda s: s.upsert_node(namespace, node_id, dict(node_attrs)))
         engine.save_to_disk()
+        if _PG_DEFER.get() is not None:      # 액션 적용 중 — 상세 조회(원격 PG 읽기)는 버려지는 값이다
+            return {"node": {"id": node_id}}
         return {"node": self.get_node_detail(namespace, node_id)}
+
+    def ingest_text(self, namespace: str, source: str, text: str,
+                    node_id: str = "", actor: str = "") -> Dict[str, Any]:
+        """추출 없는 본문 저장 — 앱이 직접 쓴 문서(PRD·ADR·회의록)용 (2026-10-17).
+
+        그런 문서는 이미 구조(노드)를 갖고 있어 LLM 개체 추출은 비용만 들고 그래프를
+        오염시킨다. 본문만 청크로 저장해 근거 인용 검색(/retrieve·청크 검색)이 되게 한다.
+
+        - 청크는 원문 오프셋을 보존한다 (segment 의 불변식 — 인용의 전제)
+        - node_id 가 있으면 청크를 그 노드의 근거로 잇는다. 없는 노드는 거부 —
+          유령 근거를 만들지 않는다
+        - 같은 source 는 교체(delete_by_source). 버전마다 source 를 달리 주면 공존한다
+        - 색인은 refresh — 바뀐 청크만 임베딩한다
+        """
+        from ..builder.segmenter import segment
+        from ..core import chunk_index as _chunk_index
+        from ..core.chunk_store import get_chunk_store
+        from ..core.review_store import get_review_store
+        from ..engines.knowledge_graph_clean import get_knowledge_graph_engine
+
+        if not self._namespace_exists(namespace):
+            return {"error": "namespace_not_found"}
+        source = (source or "").strip()
+        if not source or not (text or "").strip():
+            return {"error": "invalid", "detail": "source/text required"}
+        if node_id and node_id not in get_knowledge_graph_engine(namespace).graph:
+            return {"error": "node_not_found", "detail": node_id}
+
+        store = get_chunk_store(namespace)
+        replaced = store.delete_by_source(source)
+        chunks = segment(text, mode="auto", source=source)
+        for chunk in chunks:
+            store.add(chunk, node_ids=[node_id] if node_id else (),
+                      meta={"ingest": "text"})
+        store.save_to_disk()
+
+        indexed = 0
+        try:
+            indexed = _chunk_index.get_chunk_index(namespace).refresh()
+        except Exception as e:  # 색인 실패가 저장을 되돌리지 않는다 — 소리내어 남긴다
+            logger.warning(f"text ingest: chunk index refresh failed ({namespace}): {e}")
+
+        get_review_store(namespace).record(
+            action="text_ingest", node_id=node_id or f"source:{source}",
+            after={"source": source, "chunks": len(chunks), "replaced": replaced,
+                   "chars": len(text)},
+            actor=actor or "admin")
+        return {"source": source, "node_id": node_id or None, "chunks": len(chunks),
+                "replaced": replaced, "indexed": indexed,
+                "sections": [c.section for c in chunks if getattr(c, "section", "")]}
+
+    def delete_text(self, namespace: str, source: str, actor: str = "") -> Dict[str, Any]:
+        """본문 삭제 — ingest_text 의 짝. 한 source 의 청크를 저장소와 색인에서 지운다.
+
+        노드는 지우지 않는다(노드 삭제는 review/reject — 묘비·PG·색인). 이 경로가 없으면
+        노드를 지워도 청크가 남아 검색 결과로 계속 나온다. 없는 source 는 removed 0 —
+        같은 삭제를 다시 해도 안전하다.
+        """
+        from ..core import chunk_index as _chunk_index
+        from ..core.chunk_store import get_chunk_store
+        from ..core.review_store import get_review_store
+
+        if not self._namespace_exists(namespace):
+            return {"error": "namespace_not_found"}
+        source = (source or "").strip()
+        if not source:
+            return {"error": "invalid", "detail": "source required"}
+        store = get_chunk_store(namespace)
+        victims = [c.chunk_id for c in store.all() if c.source == source]
+        if not victims:
+            return {"source": source, "removed": 0}
+        removed = store.delete_by_source(source)
+        store.save_to_disk()
+        try:
+            _chunk_index.get_chunk_index(namespace).forget(victims)
+        except Exception as e:  # 색인은 파생 데이터 — 검색이 저장소에 없는 청크를 거른다
+            logger.warning(f"text delete: chunk index forget failed ({namespace}): {e}")
+        get_review_store(namespace).record(
+            action="text_delete", node_id=f"source:{source}",
+            before={"source": source, "chunks": removed}, actor=actor or "admin")
+        return {"source": source, "removed": removed}
 
     def update_node(self, namespace: str, node_id: str,
                     updates: Dict[str, Any],
@@ -4606,6 +4990,8 @@ class OntologyBuilderService:
             actor=actor or "admin")
         self._pg_apply(namespace, lambda s: s.upsert_node(namespace, node_id, dict(node_attrs)))
         engine.save_to_disk()
+        if _PG_DEFER.get() is not None:      # 액션 적용 중 — 상세 조회는 버려지는 값이다
+            return {"node": {"id": node_id}}
         return {"node": self.get_node_detail(namespace, node_id)}
 
     # ─── Admin: 엣지 편집 ────────────────────────────────────────────

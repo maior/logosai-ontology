@@ -16,8 +16,10 @@ env:
 from __future__ import annotations
 
 import os
+import time
 import re
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Iterator, Optional
 
 from loguru import logger
@@ -102,20 +104,63 @@ def _psycopg():
         return None
 
 
+_SHARED_CONN: ContextVar = ContextVar("ontology_pg_shared_conn", default=None)
+
+
+@contextmanager
+def shared() -> Iterator[Any]:
+    """이 구간의 connect() 가 연결 하나를 같이 쓴다 — 액션 묶음의 PG 쓰기용 (2026-10-17).
+
+    편집마다 연결을 열면 원격 PG 에서 묶음 237건이 73초 걸렸다. 열린 연결이 이미 있으면 그것을 쓴다.
+    """
+    if _SHARED_CONN.get() is not None:
+        yield _SHARED_CONN.get()
+        return
+    with connect() as conn:
+        token = _SHARED_CONN.set(conn)
+        try:
+            yield conn
+        finally:
+            _SHARED_CONN.reset(token)
+
+
 @contextmanager
 def connect() -> Iterator[Any]:
-    """psycopg 연결 컨텍스트. DSN 미설정/psycopg 부재/접속 실패 시 예외."""
+    """psycopg 연결 컨텍스트. DSN 미설정/psycopg 부재/접속 실패 시 예외.
+
+    shared() 구간 안이면 그 연결을 빌려준다(닫지 않는다)."""
+    conn = _SHARED_CONN.get()
+    if conn is not None:
+        yield conn
+        return
     dsn = get_dsn()
     if not dsn:
         raise RuntimeError("ONTOLOGY_PG_DSN 미설정")
     pg = _psycopg()
     if pg is None:
         raise RuntimeError("psycopg 미설치 (postgres extra)")
-    conn = pg.connect(dsn, connect_timeout=5)
+    # 맺은 뒤 죽은 연결(반쯤 끊긴 원격)은 keepalive 가, 끝나지 않는 질의는 statement_timeout 이 끊는다.
+    # 둘 다 없으면 질의 하나가 영원히 기다려 서버 전체가 멈춘다 (2026-10-18: 9274 가 51분 무응답, LISTEN 은 유지).
+    stmt_ms = int(os.environ.get("ONTOLOGY_PG_STATEMENT_TIMEOUT_MS", "60000"))
+    conn = pg.connect(dsn, connect_timeout=5, keepalives=1, keepalives_idle=10, keepalives_interval=5,
+                      keepalives_count=3, options=f"-c statement_timeout={stmt_ms}")
     try:
         yield conn
     finally:
         conn.close()
+
+
+# 성공한 확인은 잠깐 기억한다 (2026-11-25 실측): 읽기·쓰기마다 원격 PG 에 새 연결을 맺어 SELECT 1 을 했다 —
+# 한 번에 80~330ms, 그래프 한 번 읽는 데 4번 이상. 폴링이 겹치면 연결 폭주 → 연결 시간 초과 → 그 요청이 memory 로
+# degrade 했다(쓰기면 PG 이중기록이 빠진다). 실패는 기억하지 않는다 — 다음 호출이 복구를 곧바로 본다.
+# 기억하는 동안 PG 가 죽으면 그 질의가 예외로 실패한다 — 조용한 degrade 보다 낫다.
+AVAILABLE_TTL_S = float(os.environ.get("ONTOLOGY_PG_AVAILABLE_TTL_S", "5"))
+_available_until = 0.0
+
+
+def _reset_available_cache() -> None:
+    global _available_until
+    _available_until = 0.0
 
 
 def available() -> bool:
@@ -124,15 +169,20 @@ def available() -> bool:
     ES `available()` 과 같은 계약: 조용히 True 를 주지 않는다(가짜 성공 금지).
     실패는 WARNING 만 남기고 False — 호출측이 memory 로 degrade 한다.
     """
+    global _available_until
     if not get_dsn() or _psycopg() is None:
         return False
+    if _SHARED_CONN.get() is not None or time.monotonic() < _available_until:
+        return True                                   # 열린 연결이 있거나 방금 확인했다
     try:
         with connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
                 cur.fetchone()
+        _available_until = time.monotonic() + AVAILABLE_TTL_S
         return True
     except Exception as e:
+        _available_until = 0.0
         logger.warning(f"⚠️ PostgreSQL 접속 불가 ({e}) — memory 로 degrade")
         return False
 

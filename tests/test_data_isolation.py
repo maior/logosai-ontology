@@ -30,6 +30,7 @@ ISOLATED = (
     ("core/experiment.py", "_DEFAULT_DATA_DIR"),
     ("core/retrieval_config.py", "_DEFAULT_DATA_DIR"),
     ("core/coverage_expectations.py", "_DEFAULT_DATA_DIR"),
+    ("core/sqlite_store.py", "_DEFAULT_DATA_DIR"),   # ontology.sqlite3 — 온프레미스 내구 저장소
     ("core/npy_backend.py", "_DEFAULT_CACHE_DIR"),
     ("engines/knowledge_graph_clean.py", "_DEFAULT_DATA_DIR"),
     ("server/service.py", "_DEFAULT_DATA_DIR"),   # data/datasets — 업로드 저장소

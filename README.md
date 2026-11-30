@@ -215,6 +215,33 @@ providers:
 | Min weight | 0.1 | Minimum weight for old patterns |
 | EMA alpha | 0.3 | Exponential moving average smoothing factor |
 
+### 온프레미스 / SQLite 저장소
+
+PostgreSQL 없이 로컬 파일 하나로 그래프를 내구 저장한다 (stdlib `sqlite3`, 추가 의존성 없음).
+모델과 읽기 결과는 PostgreSQL 백엔드와 같다 — `tests/test_graph_store.py` 가 두 백엔드에 같은 계약 시험을 건다.
+
+| 환경변수 | 기본값 | 설명 |
+|----------|--------|------|
+| `ONTOLOGY_GRAPH_BACKEND` | `memory` | `sqlite` 로 두면 SQLite 가 내구 저장소. `postgres` 와 함께 쓰지 않는다(sqlite 면 PG 설정은 무시) |
+| `ONTOLOGY_SQLITE_PATH` | `<ontology>/data/ontology.sqlite3` | SQLite 파일 위치 |
+
+동작:
+- **모든 네임스페이스**가 SQLite 로 간다(PG 의 `ONTOLOGY_PG_NAMESPACES` 같은 허용목록 없음 — 로컬 파일이라 점진 이전이 필요 없다).
+- 기동 시 네임스페이스를 SQLite 에서 읽는다. SQLite 가 아직 모르는 네임스페이스는 JSON 체크포인트(`data/kg_<ns>.json`)를 읽고 그 자리에서 SQLite 로 흡수한다.
+- 체크포인트를 저장할 때마다 SQLite 에도 증분 반영된다. JSON 체크포인트는 지금처럼 계속 쓰인다.
+- 네임스페이스 삭제는 SQLite 행까지 지운다 — 같은 이름으로 다시 만들면 빈 그래프다.
+- 파일을 열 수 없으면 WARNING 을 남기고 memory(JSON) 로 degrade 한다.
+- 스키마 버전은 `PRAGMA user_version` 에 있다. 코드보다 새 버전의 파일은 열지 않는다.
+
+기존 데이터 이전 (멱등 — 다시 돌리면 `changed 0`, 끝에 노드·엣지 수를 대조):
+
+```bash
+python -m ontology.scripts.migrate_to_sqlite --from json --all
+python -m ontology.scripts.migrate_to_sqlite --from json --namespace <ns> --to /path/to/ontology.sqlite3
+# PostgreSQL 에서 옮길 때 (접속 정보는 환경변수로만)
+ONTOLOGY_PG_DSN=... python -m ontology.scripts.migrate_to_sqlite --from postgres --all
+```
+
 ## Architecture
 
 ### Core Design Principles

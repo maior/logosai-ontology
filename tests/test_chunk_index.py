@@ -45,6 +45,13 @@ def fake_embed(texts):
     return vectors
 
 
+@pytest.fixture(autouse=True)
+def _own_vector_cache(tmp_path, monkeypatch):
+    """청크 색인은 이제 작아도 디스크 캐시(npy)를 쓴다 — 시험마다 캐시 폴더를 따로 둔다(앞 시험의 캐시를 읽지 않게)."""
+    from ontology.core import npy_backend
+    monkeypatch.setattr(npy_backend, "_DEFAULT_CACHE_DIR", tmp_path / "vectors")
+
+
 @pytest.fixture
 def store(tmp_path):
     store = ChunkStore(namespace="idx", path=tmp_path / "chunks.jsonl")
@@ -145,3 +152,27 @@ class TestDegradation:
 
 def hits_scores(hits):
     return [score for _chunk, score in hits]
+
+
+class TestSmallChunkSetsStillPersist:
+    """2026-11-25: logosworks 청크 1,999개 — 임계 2,000 에 1개 모자라 memory tier 가 골라졌고, memory 는 디스크 캐시가
+    없어 재기동마다 문단 1,999개를 bge-m3 로 다시 임베딩했다(4분, CPU 600%). 그동안 읽기 차선이 막혀 문서 읽기가
+    시간 초과로 멈췄다. npy 도 같은 정확 검색이고 캐시만 더한다 — 청크에서 memory 를 고를 이유가 없다."""
+
+    def test_a_small_auto_index_uses_a_persisting_tier(self, store):
+        idx = ChunkIndex(store=store, embed_fn=fake_embed)
+        assert hasattr(idx.backend, "save_to_disk")
+
+    def test_the_next_process_does_not_reembed(self, store):
+        ChunkIndex(store=store, embed_fn=fake_embed).refresh()
+        calls = []
+
+        def counting(texts):
+            calls.append(len(texts))
+            return fake_embed(texts)
+        again = ChunkIndex(store=store, embed_fn=counting)
+        assert again.refresh() == 0 and sum(calls) == 0
+
+    def test_an_explicit_memory_override_is_respected(self, store):
+        idx = ChunkIndex(store=store, embed_fn=fake_embed, backend_override="memory")
+        assert not hasattr(idx.backend, "save_to_disk")            # 대조 — 명시한 선택은 그대로

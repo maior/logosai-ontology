@@ -22,6 +22,7 @@ KorAct(gov/desktopgui)가 실증한 필요다: LLM 추출은 틀리고, 검수�
 
 import json
 from dataclasses import asdict, dataclass
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -29,6 +30,10 @@ from typing import Any, Dict, List, Optional
 from loguru import logger
 
 _DEFAULT_DATA_DIR = Path(__file__).parent.parent / "data"
+
+# 액션 적용 중이면 그 액션을 감사 사유로 단다 — 노드 이력에서 "어느 액션이 바꿨나"가 보이게.
+# 쓰기 메서드마다 인자를 늘리지 않고 적용 구간에서만 설정한다 (ontology_model 액션, 2026-10-17).
+CURRENT_REASON: ContextVar = ContextVar("ontology_action_reason", default="")
 
 
 @dataclass
@@ -140,7 +145,7 @@ class ReviewStore:
         프로세스가 죽는 순간 묘비가 사라지고 오추출이 부활한다.
         """
         event = ReviewEvent(action=action, node_id=node_id, actor=actor,
-                            reason=reason, source=source,
+                            reason=reason or CURRENT_REASON.get(), source=source,
                             before=before, after=after,
                             at=datetime.now().isoformat())
         self._apply(event)

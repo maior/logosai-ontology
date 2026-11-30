@@ -119,8 +119,7 @@ pg_required = pytest.mark.skipif(
     not pg.available(), reason="ONTOLOGY_PG_DSN 미설정/접속 불가 — PG 통합 skip")
 
 
-@pytest.fixture
-def seeded_pg():
+def _seed_pg():
     """throwaway 네임스페이스에 동일 데이터를 심고, 끝나면 지운다."""
     import json
     schema = pg.get_schema()
@@ -147,124 +146,135 @@ def seeded_pg():
         conn.commit()
 
 
-@pg_required
-def test_parity_list_nodes(seeded_pg):
+def _seed_sqlite(tmp_path):
+    """같은 데이터를 SQLite 에 — 쓰기 프리미티브로 심는다(파일은 tmp, 실 data/ 무관)."""
+    from ontology.core.sqlite_store import SqliteGraphStore
+    store = SqliteGraphStore(tmp_path / "parity.sqlite3")
+    for nid, ntype, name, trust, props in NODES:
+        store.upsert_node(NS, nid, {"type": ntype, "name": name, "trust": trust, **props})
+    for s, p, t in EDGES:
+        store.add_edge(NS, s, p, t)
+    yield store
+
+
+# 계약 테스트는 내구 백엔드 전부에 대해 돈다 — PG 는 접속 가능할 때만,
+# SQLite 는 stdlib 이라 항상. 같은 단언을 두 백엔드에 거는 것이 계약이다.
+@pytest.fixture(params=["postgres", "sqlite"])
+def seeded_store(request, tmp_path):
+    if request.param == "postgres":
+        if not pg.available():
+            pytest.skip("ONTOLOGY_PG_DSN 미설정/접속 불가 — PG 통합 skip")
+        yield from _seed_pg()
+    else:
+        yield from _seed_sqlite(tmp_path)
+
+
+def test_parity_list_nodes(seeded_store):
     mem = InMemoryGraphStore(_build_networkx())
-    assert _norm_nodes(mem.list_nodes(NS)) == _norm_nodes(seeded_pg.list_nodes(NS))
+    assert _norm_nodes(mem.list_nodes(NS)) == _norm_nodes(seeded_store.list_nodes(NS))
 
 
-@pg_required
-def test_parity_list_nodes_filtered(seeded_pg):
+def test_parity_list_nodes_filtered(seeded_store):
     mem = InMemoryGraphStore(_build_networkx())
     for kw in [dict(node_type="place"), dict(trust="authoritative"),
                dict(q="경주"), dict(prop="source")]:
         assert _norm_nodes(mem.list_nodes(NS, **kw)) == \
-               _norm_nodes(seeded_pg.list_nodes(NS, **kw)), f"mismatch on {kw}"
+               _norm_nodes(seeded_store.list_nodes(NS, **kw)), f"mismatch on {kw}"
 
 
-@pg_required
-def test_parity_ordering_collation(seeded_pg):
+def test_parity_ordering_collation(seeded_store):
     """콜레이션 정합 — COLLATE "C" 로 PG 정렬이 memory(파이썬 코드포인트)와
     **순서까지** 일치. 재정렬 없이 그대로 비교 + 페이지네이션 창도 일치."""
     mem = InMemoryGraphStore(_build_networkx())
     m = mem.list_nodes(NS)["items"]
-    p = seeded_pg.list_nodes(NS)["items"]
+    p = seeded_store.list_nodes(NS)["items"]
     assert [x["node_id"] for x in m] == [x["node_id"] for x in p]  # 순서 동일
     # 창(offset/limit)도 같은 항목
     mw = mem.list_nodes(NS, offset=1, limit=2)["items"]
-    pw = seeded_pg.list_nodes(NS, offset=1, limit=2)["items"]
+    pw = seeded_store.list_nodes(NS, offset=1, limit=2)["items"]
     assert [x["node_id"] for x in mw] == [x["node_id"] for x in pw]
     # 엣지 순서도 동일
     me = mem.list_edges(NS)["edges"]
-    pe = seeded_pg.list_edges(NS)["edges"]
+    pe = seeded_store.list_edges(NS)["edges"]
     assert [(e["source"], e["predicate"], e["target"]) for e in me] == \
            [(e["source"], e["predicate"], e["target"]) for e in pe]
 
 
-@pg_required
-def test_parity_list_edges(seeded_pg):
+def test_parity_list_edges(seeded_store):
     mem = InMemoryGraphStore(_build_networkx())
-    assert _norm_edges(mem.list_edges(NS)) == _norm_edges(seeded_pg.list_edges(NS))
+    assert _norm_edges(mem.list_edges(NS)) == _norm_edges(seeded_store.list_edges(NS))
     assert _norm_edges(mem.list_edges(NS, predicate="located_in")) == \
-           _norm_edges(seeded_pg.list_edges(NS, predicate="located_in"))
+           _norm_edges(seeded_store.list_edges(NS, predicate="located_in"))
 
 
-@pg_required
-def test_parity_neighbors(seeded_pg):
+def test_parity_neighbors(seeded_store):
     mem = InMemoryGraphStore(_build_networkx())
     for anchor in ["place:경주", "temple:불국사", "heritage:석굴암"]:
         assert _norm_neighbors(mem.list_neighbors(NS, anchor)) == \
-               _norm_neighbors(seeded_pg.list_neighbors(NS, anchor)), anchor
+               _norm_neighbors(seeded_store.list_neighbors(NS, anchor)), anchor
 
 
-@pg_required
-def test_parity_neighbors_missing(seeded_pg):
+def test_parity_neighbors_missing(seeded_store):
     mem = InMemoryGraphStore(_build_networkx())
     assert mem.list_neighbors(NS, "nope")["error"] == \
-           seeded_pg.list_neighbors(NS, "nope")["error"] == "node_not_found"
+           seeded_store.list_neighbors(NS, "nope")["error"] == "node_not_found"
 
 
 # ─── P4-b: stats/detail 강등 — 4개 신규 메서드 parity ─────────────────────
-@pg_required
-def test_parity_aggregate(seeded_pg):
+def test_parity_aggregate(seeded_store):
     mem = InMemoryGraphStore(_build_networkx())
-    assert mem.aggregate(NS) == seeded_pg.aggregate(NS)  # nodes,edges,trust 동일
+    assert mem.aggregate(NS) == seeded_store.aggregate(NS)  # nodes,edges,trust 동일
 
 
-@pg_required
-def test_parity_distributions(seeded_pg):
+def test_parity_distributions(seeded_store):
     mem = InMemoryGraphStore(_build_networkx())
-    assert mem.distributions(NS) == seeded_pg.distributions(NS)
+    assert mem.distributions(NS) == seeded_store.distributions(NS)
 
 
-@pg_required
-def test_parity_review_counts(seeded_pg):
+def test_parity_review_counts(seeded_store):
     mem = InMemoryGraphStore(_build_networkx())
     # 불국사=confirmed, 서울=rejected, 나머지 source 있는 노드는 pending
     conf, rej = {"temple:불국사"}, {"place:서울"}
-    assert mem.review_counts(NS, conf, rej) == seeded_pg.review_counts(NS, conf, rej)
+    assert mem.review_counts(NS, conf, rej) == seeded_store.review_counts(NS, conf, rej)
 
 
-@pg_required
-def test_parity_query_prop_value(seeded_pg):
+def test_parity_query_prop_value(seeded_store):
     """프로퍼티 값 검색 parity — era=신라 (불국사만)."""
     mem = InMemoryGraphStore(_build_networkx())
     for kw in [dict(prop_key="era", prop_value="신라", prop_op="eq"),
                dict(prop_key="source", prop_value="wiki", prop_op="eq"),
                dict(prop_key="source", prop_op="exists"),
                dict(prop_key="definition", prop_value="사찰", prop_op="contains")]:
-        m = mem.query_nodes(NS, **kw); p = seeded_pg.query_nodes(NS, **kw)
+        m = mem.query_nodes(NS, **kw); p = seeded_store.query_nodes(NS, **kw)
         assert m["total"] == p["total"], kw
         assert sorted(i["node_id"] for i in m["items"]) == \
                sorted(i["node_id"] for i in p["items"]), kw
 
 
-@pg_required
-def test_parity_query_relationship(seeded_pg):
+def test_parity_query_relationship(seeded_store):
     """관계 검색 parity — 'N 이 경주에 located_in' = N 의 out 엣지."""
     mem = InMemoryGraphStore(_build_networkx())
     kw = dict(rel_predicate="located_in", rel_target="place:경주", rel_direction="out")
-    m = mem.query_nodes(NS, **kw); p = seeded_pg.query_nodes(NS, **kw)
+    m = mem.query_nodes(NS, **kw); p = seeded_store.query_nodes(NS, **kw)
     assert {i["node_id"] for i in m["items"]} == {i["node_id"] for i in p["items"]} \
            == {"temple:불국사", "heritage:석굴암"}
     # 타입 제약: place 타입 노드로 가는 엣지를 가진 노드(out)
     kw2 = dict(rel_target_type="place", rel_direction="out")
-    m2 = mem.query_nodes(NS, **kw2); p2 = seeded_pg.query_nodes(NS, **kw2)
+    m2 = mem.query_nodes(NS, **kw2); p2 = seeded_store.query_nodes(NS, **kw2)
     assert {i["node_id"] for i in m2["items"]} == {i["node_id"] for i in p2["items"]} \
            == {"temple:불국사", "heritage:석굴암"}
     # 프로퍼티 + 관계 결합: era 있음 + 경주로 located_in → 불국사만(era 보유)
     kw3 = dict(prop_key="era", prop_op="exists", rel_predicate="located_in",
                rel_target="place:경주", rel_direction="out")
-    m3 = mem.query_nodes(NS, **kw3); p3 = seeded_pg.query_nodes(NS, **kw3)
+    m3 = mem.query_nodes(NS, **kw3); p3 = seeded_store.query_nodes(NS, **kw3)
     assert {i["node_id"] for i in m3["items"]} == {i["node_id"] for i in p3["items"]} \
            == {"temple:불국사"}
 
 
-@pg_required
-def test_parity_node_detail(seeded_pg):
+def test_parity_node_detail(seeded_store):
     mem = InMemoryGraphStore(_build_networkx())
     md = mem.node_detail(NS, "heritage:석굴암")
-    pd = seeded_pg.node_detail(NS, "heritage:석굴암")
+    pd = seeded_store.node_detail(NS, "heritage:석굴암")
     assert md["id"] == pd["id"] == "heritage:석굴암"
     # 엣지 집합 동일(순서 무관)
     def es(x): return sorted((e["predicate"], e["target"]) for e in x)
@@ -273,7 +283,7 @@ def test_parity_node_detail(seeded_pg):
     # 핵심 attrs 일치
     assert pd["attrs"]["type"] == md["attrs"]["type"] == "heritage"
     assert pd["attrs"]["name"] == "석굴암"
-    assert seeded_pg.node_detail(NS, "nope") is None
+    assert seeded_store.node_detail(NS, "nope") is None
 
 
 # ─── P2: dual-write (sync_from_graph) 정확성 ─────────────────────────────

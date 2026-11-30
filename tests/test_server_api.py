@@ -677,3 +677,50 @@ class TestNamespaceListingFilters:
         # 목록에서만 뺄 뿐, 직접 조회는 여전히 가능해야 함
         res = client.get("/api/v1/ontology/graphs/default")
         assert res.status_code == 200
+
+
+class TestGraphDataAttrs:
+    """/data?attrs=true — 노드 속성까지 한 번에 (2026-10-17, LogosWorks 대시보드).
+
+    노드마다 상세를 따로 부르면 100개에 25초가 걸린다. 기본값은 바꾸지 않는다 —
+    기존 소비자(그래프 탐색 화면)는 속성 없이 가볍게 받는다."""
+
+    def test_default_payload_has_no_attrs(self, client):
+        ns = unique_ns()
+        build(client, upload_sample(client), ns)
+        nodes = client.get(f"/api/v1/ontology/graphs/{ns}/data").json()["nodes"]
+        assert nodes and all("attrs" not in n for n in nodes)          # 기존 형태 유지
+
+    def test_attrs_flag_includes_node_properties(self, client):
+        ns = unique_ns()
+        build(client, upload_sample(client), ns)
+        r = client.post(f"/api/v1/ontology/graphs/{ns}/nodes", json={
+            "node_type": "WorkOrder", "name": "WO-1", "attrs": {"status": "queued", "budget_usd": 5}})
+        assert r.status_code == 200
+        nodes = client.get(f"/api/v1/ontology/graphs/{ns}/data", params={"attrs": "true"}).json()["nodes"]
+        wo = next(n for n in nodes if n["id"] == "WorkOrder:WO-1")
+        assert wo["attrs"]["status"] == "queued" and wo["attrs"]["budget_usd"] == 5
+        assert all(not k.startswith("_") for n in nodes for k in n["attrs"])   # 내부 키는 내보내지 않는다
+
+    def test_offset_and_types_page_through_without_the_2000_cap(self, client):
+        """2026-10-31 PRJ-0040 — 그래프가 2011 노드라 limit 2000 상한에서 말없이 잘렸다(offset 이 없었다).
+        total 로 잘림을 알리고, offset 으로 끝까지 읽고, types 로 필요한 타입만 읽는다."""
+        ns = unique_ns()
+        build(client, upload_sample(client), ns)
+        for i in range(5):
+            assert client.post(f"/api/v1/ontology/graphs/{ns}/nodes", json={
+                "node_type": "WorkOrder", "name": f"WO-{i}", "attrs": {"n": i}}).status_code == 200
+        url = f"/api/v1/ontology/graphs/{ns}/data"
+        full = client.get(url, params={"limit": 2000}).json()
+        assert full["total"] == len(full["nodes"]) > 5
+        pages, off = [], 0
+        while off < full["total"]:
+            page = client.get(url, params={"limit": 3, "offset": off, "attrs": "true"}).json()
+            assert page["total"] == full["total"] and len(page["nodes"]) <= 3
+            pages += page["nodes"]
+            off += len(page["nodes"])
+        assert [n["id"] for n in pages] == [n["id"] for n in full["nodes"]]     # 겹침·빠짐 없이 같은 순서
+        wo = client.get(url, params={"types": "WorkOrder", "attrs": "true"}).json()
+        assert wo["total"] == 5 and {n["attrs"]["n"] for n in wo["nodes"]} == set(range(5))
+        assert all(n["type"] == "WorkOrder" for n in wo["nodes"])
+        assert client.get(url, params={"types": "WorkOrder,NoSuchType"}).json()["total"] == 5

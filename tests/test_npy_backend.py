@@ -263,3 +263,34 @@ class TestSearchStillWorks:
         assert len(restored) == 2
         assert all(h["node_id"] != "shopping_agent"
                    for h in restored.search("쇼핑 상품", top_k=5))
+
+
+class TestBuildPersistsItself:
+    """2026-11-25: 운영에서는 아무도 save_to_disk 를 부르지 않았다 — 위 시험은 손으로 불러 통과했다.
+    로그에 'Vector cache saved' 0건, 9274 재기동마다 logosworks 노드 5,000여 개를 bge-m3 로 처음부터 다시 임베딩했고
+    (5~25분, CPU 600%), 그동안 한 줄 읽기 차선이 막혀 LogosWorks 의 문서 읽기가 전부 시간 초과로 멈췄다."""
+
+    def test_a_build_alone_leaves_a_cache_the_next_process_uses(self, tmp_path, graph):
+        first = NpyBackend(cache_dir=tmp_path, namespace="ns", embed_fn=CountingEmbed())
+        first.build_from_graph(graph, node_types=None)            # 운영 경로 — save 를 따로 부르지 않는다
+        counter = CountingEmbed()
+        second = NpyBackend(cache_dir=tmp_path, namespace="ns", embed_fn=counter)
+        assert second.load_from_disk()
+        second.build_from_graph(graph, node_types=None)
+        assert counter.texts_embedded == 0
+
+    def test_dropping_stale_nodes_is_persisted(self, tmp_path, graph):
+        first = NpyBackend(cache_dir=tmp_path, namespace="ns", embed_fn=CountingEmbed())
+        first.build_from_graph(graph, node_types=None)
+        graph.remove_node("calc_agent")
+        first.build_from_graph(graph, node_types=None)
+        second = NpyBackend(cache_dir=tmp_path, namespace="ns", embed_fn=CountingEmbed())
+        second.load_from_disk()
+        assert len(second) == 2
+
+    def test_an_unchanged_build_does_not_rewrite_the_cache(self, tmp_path, graph):
+        b = NpyBackend(cache_dir=tmp_path, namespace="ns", embed_fn=CountingEmbed())
+        b.build_from_graph(graph, node_types=None)
+        before = b.vectors_path.stat().st_mtime_ns
+        b.build_from_graph(graph, node_types=None)                  # 대조 — 바뀐 게 없으면 수십 MB 를 다시 쓰지 않는다
+        assert b.vectors_path.stat().st_mtime_ns == before

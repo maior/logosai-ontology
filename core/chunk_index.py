@@ -18,7 +18,7 @@ Chunk index — 원문 청크에 대한 의미/하이브리드 검색.
 파생 데이터고, 원문은 저장소에 이미 있다.
 """
 
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from loguru import logger
 
@@ -52,10 +52,15 @@ class ChunkIndex:
         """첫 사용 때 tier 를 고른다. 청크 수 기준 — 노드보다 훨씬 많으므로
         같은 임계값이 다른 tier 를 뽑는다(그게 맞다)."""
         if self._backend is None:
-            from .vector_backend import select_backend
+            from .vector_backend import TIER_MEMORY, TIER_NPY, decide_backend_tier, select_backend
+            override = self._backend_override
+            if not override and decide_backend_tier(len(self.store)) == TIER_MEMORY:
+                # 청크는 memory 를 쓰지 않는다 — npy 도 같은 정확 검색이고 디스크 캐시만 더한다. memory 면 재기동마다
+                # 문단 전부를 다시 임베딩한다(2026-11-25 logosworks 1,999개: 임계에 1개 모자라 4분, CPU 600%).
+                override = TIER_NPY
             self._backend = select_backend(
                 len(self.store), embed_fn=self._resolve_embed_fn(),
-                override=self._backend_override,
+                override=override,
                 namespace=f"chunks_{self._namespace}")
             # 디스크 캐시 로드 — 대형 청크 네임스페이스(예: AI-Coach 7,643)가
             # 프로세스마다 전량 재임베딩하지 않도록(느림·OOM 로 서버가 죽었다).
@@ -103,6 +108,17 @@ class ChunkIndex:
             if hasattr(self.backend, "save_to_disk"):
                 self.backend.save_to_disk()
         return indexed
+
+    def forget(self, chunk_ids: Iterable[str]) -> int:
+        """지운 청크를 인덱스에서도 내린다. 남겨 두면 top_k 자리를 잔재가 차지한다."""
+        gone = 0
+        for cid in chunk_ids:
+            self._indexed.pop(cid, None)
+            if self.backend.remove(cid):
+                gone += 1
+        if gone and hasattr(self.backend, "save_to_disk"):
+            self.backend.save_to_disk()
+        return gone
 
     # ─── 검색 ────────────────────────────────────────────────────────
 
