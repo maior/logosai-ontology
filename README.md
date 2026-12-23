@@ -15,6 +15,12 @@ and needs no external database.
 - **LLM only where you ask for it.** Records, hand-made nodes and plain text go in without any model call. Extraction from documents uses the provider you choose, including an OpenAI-compatible server on your own network.
 - **Standard export.** Any namespace exports as OWL/Turtle or JSON.
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/maior/logosai-ontology/main/docs/architecture.png" alt="A passage in a document is linked to a typed node, a person confirms or rejects what the LLM extracted, and an answer returns the passage, its file and the node that led to it." width="720"/>
+</p>
+
+Extracted nodes are in the graph before they are reviewed; rejecting one takes it out and keeps it out.
+
 ## Which tool fits
 
 | If you need | Look at | Why |
