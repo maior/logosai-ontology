@@ -15,6 +15,18 @@ and needs no external database.
 - **LLM only where you ask for it.** Records, hand-made nodes and plain text go in without any model call. Extraction from documents uses the provider you choose, including an OpenAI-compatible server on your own network.
 - **Standard export.** Any namespace exports as OWL/Turtle or JSON.
 
+## Which tool fits
+
+| If you need | Look at | Why |
+|---|---|---|
+| Agent memory, or facts that change over time | [Graphiti](https://github.com/getzep/graphiti) | Every fact has a validity window; old facts are invalidated, not deleted |
+| A graph built automatically from many documents, for question answering | [LightRAG](https://github.com/HKUDS/LightRAG) | LLM extraction with incremental updates, and several production storage backends |
+| Knowledge that a person reviews, and that you can export as OWL | **LogosAI Ontology** | Review queue with remembered rejections, typed nodes you can also enter by hand without an LLM, Turtle export |
+
+All three can trace an answer back to its source, and all three can start without a database server.
+We have not measured retrieval quality against the other two.
+Checked against each project's public README on 2026-12-23. If something is out of date, please open an issue.
+
 ## Install
 
 ```bash
