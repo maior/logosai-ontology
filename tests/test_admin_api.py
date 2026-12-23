@@ -808,6 +808,36 @@ class TestProjects:
         finally:
             client.delete(f"/api/v1/ontology/graphs/{name}")
 
+    def test_created_project_is_listed_before_its_first_node(self, client):
+        """그래프가 아직 없는 프로젝트도 목록에 있다. 빠져 있으면 목록으로 존재를
+        확인하는 클라이언트(logosai KnowledgeBase)가 문서만 넣은 저장소를 '없음'으로 읽는다."""
+        from ontology.engines.knowledge_graph_clean import _kg_instances
+        def listed():
+            return [n["namespace"] for n in
+                    client.get("/api/v1/ontology/namespaces").json()["namespaces"]]
+        name = unique_ns()
+        assert name not in listed()
+        assert client.post("/api/v1/ontology/admin/projects",
+                           json={"name": name}).status_code == 200
+        try:
+            assert listed().count(name) == 1
+            assert name not in _kg_instances      # 목록 조회가 빈 엔진을 만들지 않는다
+        finally:
+            client.delete(f"/api/v1/ontology/graphs/{name}")
+        assert name not in listed()
+
+    def test_project_with_a_graph_is_listed_once(self, client):
+        name = unique_ns()
+        client.post("/api/v1/ontology/admin/projects", json={"name": name})
+        try:
+            assert client.post(f"/api/v1/ontology/graphs/{name}/nodes", json={
+                "node_type": "Material", "name": "x"}).status_code == 200
+            rows = [n for n in client.get("/api/v1/ontology/namespaces").json()["namespaces"]
+                    if n["namespace"] == name]
+            assert len(rows) == 1 and rows[0]["nodes"] == 1
+        finally:
+            client.delete(f"/api/v1/ontology/graphs/{name}")
+
     def test_create_duplicate_invalid_protected(self, client):
         name = unique_ns()
         assert client.post("/api/v1/ontology/admin/projects",

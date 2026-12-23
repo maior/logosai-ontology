@@ -50,7 +50,7 @@ try:
     from importlib.metadata import version as _pkg_version
     __version__ = _pkg_version("logosai-ontology")
 except Exception:
-    __version__ = "2.0.4"
+    __version__ = "2.0.5"
 __author__ = "Logos AI Team"
 
 __all__ = list(_LAZY)

@@ -623,6 +623,16 @@ class OntologyBuilderService:
         return {"namespace": namespace, "total": len(all_ids), "offset": offset, "nodes": nodes, "links": links}
 
     def list_namespaces(self) -> List[Dict[str, Any]]:
+        """그래프가 있는 네임스페이스 + 만들어 두고 아직 그래프가 없는 프로젝트.
+
+        뒤쪽이 빠지면 문서만 넣은 저장소가 '없는 네임스페이스'로 읽힌다."""
+        listed = self._graph_namespaces()
+        names = {entry["namespace"] for entry in listed}
+        listed += [{"namespace": p["namespace"]} for p in self.projects.list()
+                   if p["namespace"] not in names]
+        return sorted(listed, key=lambda entry: entry["namespace"])
+
+    def _graph_namespaces(self) -> List[Dict[str, Any]]:
         """디스크 체크포인트 + 현재 로드된 인스턴스의 네임스페이스 목록."""
         from ..engines.knowledge_graph_clean import _DEFAULT_DATA_DIR, _kg_instances
 
@@ -3891,7 +3901,7 @@ class OntologyBuilderService:
         네임스페이스 하나가 깨져도(체크포인트 손상 등) 대시보드 전체가
         죽으면 안 된다 — 그 행만 error 로 degrade 한다.
         """
-        graph_names = {m["namespace"] for m in self.list_namespaces()}
+        graph_names = {m["namespace"] for m in self._graph_namespaces()}
         project_recs = {p["namespace"]: p for p in self.projects.list()}
         entries: List[Dict[str, Any]] = []
         for name in sorted(graph_names | set(project_recs)):
