@@ -95,14 +95,72 @@ def build_schema_proposal_prompt(sample_text: str,
                                             vocab_block=vocab_block)
 
 
-def build_extraction_prompt(schema: BuilderSchema, text: str) -> str:
+_DEFINITIONS_BLOCK = """
+## 술어 정의 (관계는 이 정의에 맞을 때만 만드세요)
+{lines}
+정의에 맞는 술어가 없으면 그 관계는 만들지 마세요. 비슷한 이름의 술어에 끼워 넣지 마세요.
+"""
+
+
+# 이 지시문이 한국어라 모델이 한국어로 따라 쓴다. "텍스트와 같은 언어로" 한 줄로는
+# 바뀌지 않았다(실측 2026-12-17, flash-lite: 정의 52개 중 한국어 52 → 아래 문구로 0).
+_LANGUAGE_BLOCK = """
+## 출력 언어 (중요)
+이 지시문은 한국어지만, attrs의 definition과 aliases는 {target} 쓰세요. 한국어로 번역하지 마세요.
+entity의 name은 텍스트에 나온 표기 그대로 두세요(번역하지 마세요).
+"""
+# "source" 는 문장이 적은 조각(표·목록)에서 무시될 수 있다 — 같은 실측에서 조각 25개 중 3개.
+# 문서 언어를 알면 언어 이름을 직접 주는 쪽이 확실하다(같은 조각에서 8/8).
+_SOURCE_TARGET = ("**아래 텍스트가 쓰인 언어**로 (텍스트가 영어면 영어로, "
+                  "일본어면 일본어로)")
+
+SOURCE_LANGUAGE = "source"
+_MAX_LANGUAGE_LEN = 40
+
+
+def normalize_output_language(value) -> Optional[str]:
+    """추출 출력 언어 옵션을 정리한다. None = 지시 없음(종전 동작).
+
+    "source" 는 문서의 언어를 따르라는 뜻이고, 그 밖의 값은 언어 이름이다.
+    프롬프트에 그대로 들어가는 값이라 길이와 줄바꿈을 막는다."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("output_language must be a string")
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > _MAX_LANGUAGE_LEN or any(
+            ch in cleaned for ch in "\n\r"):
+        raise ValueError(
+            f"output_language must be 'source' or a language name "
+            f"(1-{_MAX_LANGUAGE_LEN} chars, one line)")
+    return SOURCE_LANGUAGE if cleaned.lower() == SOURCE_LANGUAGE else cleaned
+
+
+def build_extraction_prompt(schema: BuilderSchema, text: str,
+                            output_language: Optional[str] = None) -> str:
     predicate_lines = ", ".join(
         f"{name}({dom}→{rng})" for name, (dom, rng) in schema.predicates.items())
-    return _PROMPT_TEMPLATE.format(
+    prompt = _PROMPT_TEMPLATE.format(
         node_types=", ".join(schema.node_types),
         predicates=predicate_lines,
         text=text,
     )
+    # 추가 블록은 규칙 목록 뒤, 출력 형식 앞에 둔다 — 텍스트보다 먼저 읽히게.
+    # 아무 블록도 없으면 종전 프롬프트 그대로다.
+    block = ""
+    definitions = getattr(schema, "definitions", None) or {}
+    if definitions:
+        lines = "\n".join(f"- {name}: {definitions[name]}"
+                          for name in schema.predicates if name in definitions)
+        block += _DEFINITIONS_BLOCK.format(lines=lines)
+    language = normalize_output_language(output_language)
+    if language is not None:
+        target = (_SOURCE_TARGET if language == SOURCE_LANGUAGE
+                  else f"**{language}**(으)로")
+        block += _LANGUAGE_BLOCK.format(target=target)
+    if not block:
+        return prompt
+    return prompt.replace("\n## 출력 형식", block + "\n## 출력 형식", 1)
 
 
 def parse_llm_json(raw: str) -> Optional[Dict[str, Any]]:

@@ -502,7 +502,9 @@ class OntologyBuilderService:
                         llm_model: Optional[str] = None,
                         llm_provider: str = "google",
                         llm_base_url: Optional[str] = None,
-                        rebuild: bool = False) -> None:
+                        rebuild: bool = False,
+                        extract_scope: Optional[bool] = None,
+                        output_language: Optional[str] = None) -> None:
         job = self.jobs[job_id]
         job["status"] = "running"
         try:
@@ -542,6 +544,8 @@ class OntologyBuilderService:
                 llm_provider=llm_provider,
                 llm_base_url=llm_base_url,
                 auto_save=save,
+                extract_scope=extract_scope,
+                output_language=output_language,
             )
             report = await builder.build_from_folder(self.dataset_path(dataset_id))
             self._mirror_to_durable(namespace)   # 축 5 — best-effort (PG 또는 SQLite)
@@ -1341,6 +1345,224 @@ class OntologyBuilderService:
         entries = get_experiment_store(namespace).entries(limit=limit,
                                                           layer=layer)
         return {"namespace": namespace, "entries": entries}
+
+    _LINK_PREDICTION_METHODS = ("random", "knn", "ppr", "rrf")
+    # 융합이 구성원에게 예산의 몇 배 깊이까지 묻는가. **미측정 상수**다 —
+    # 레코드에 남기므로 바꿔 재면 비교된다.
+    _LINK_FUSION_POOL_FACTOR = 3
+    _LINK_FOLD_MAX_PLANS = 16       # 한 번에 재는 접기 계획 수
+    _LINK_FOLD_MAX_FOLDS = 8        # 한 계획의 접는 횟수
+
+    def run_link_prediction_baselines(self, namespace: str, budget: int = 10,
+                                      max_links: int = 200,
+                                      methods: Optional[List[str]] = None,
+                                      actor: str = "manual",
+                                      plans: Optional[List[str]] = None,
+                                      fuse_knn: bool = False,
+                                      strict: bool = False
+                                      ) -> Dict[str, Any]:
+        """후보 생성 기준선 — 근거 링크를 가리고 같은 예산에서 되찾게 한다.
+
+        무작위(기대값) · 임베딩 kNN(라이브 청크 색인) · PPR 확산(라이브 확산
+        부품) · 그 둘의 RRF 융합. 학습 없음, LLM 0콜. 학습하는 방법을 들이기 전에 넘어야
+        할 선을 재는 것이다 (core/link_prediction.py).
+
+        plans 를 주면 접기 계획("evid>struct" 꼴, core/folding.py)마다 한 줄을
+        같은 표본·같은 예산으로 더 잰다 — 접는 횟수와 순서의 축이다.
+        fuse_knn 은 계획마다 임베딩 kNN 과의 RRF 융합 행을, strict 는 그래프를
+        쓰는 방법마다 '가린 문단을 함께 인용한 개체 사이의 선'까지 가린 행을
+        (이름 끝 "|strict") **추가로** 낸다.
+
+        레코드는 layer="link_prediction" — retrieval 층의 화면·추천과 섞이지
+        않고, eval_history 도 건드리지 않는다.
+        """
+        import statistics
+        import time as _time
+        from datetime import datetime as _dt
+
+        from ..core.chunk_index import get_chunk_index
+        from ..core.chunk_store import get_chunk_store
+        from ..core.eval_history import config_fingerprint
+        from ..core.experiment import (get_experiment_store, graph_fingerprint,
+                                       sample_warnings)
+        from ..core.folding import (DEFAULT_KEEP, PLAN_SEPARATOR,
+                                    make_fold_ranker, parse_plan, plan_name)
+        from ..core.graph_propagation import DEFAULT_DAMPING
+        from ..core.graph_retrieval import RRF_K
+        from ..core.link_prediction import (evaluate_links, evidence_links,
+                                            make_fused_ranker, make_ppr_ranker,
+                                            sample_links)
+        from ..core.search_qa import chunk_hits_to_ids
+        from ..core.semantic_index import compose_node_text, count_embeds
+        from ..engines.knowledge_graph_clean import get_knowledge_graph_engine
+
+        if not self._namespace_exists(namespace):
+            return {"error": "namespace_not_found"}
+        if not isinstance(budget, int) or isinstance(budget, bool) \
+                or not 1 <= budget <= 100:
+            return {"error": "invalid", "detail": "budget 은 1..100 정수"}
+        if not isinstance(max_links, int) or isinstance(max_links, bool) \
+                or max_links < 0:
+            return {"error": "invalid",
+                    "detail": "max_links 는 0(전량) 이상의 정수"}
+        if methods is None:
+            methods = list(self._LINK_PREDICTION_METHODS)
+        bad = [m for m in methods if m not in self._LINK_PREDICTION_METHODS]
+        if bad or not methods:
+            return {"error": "invalid",
+                    "detail": f"methods {bad or '비어 있음'} — 허용: "
+                              f"{list(self._LINK_PREDICTION_METHODS)}"}
+        fold_plans: Dict[str, tuple] = {}
+        if len(plans or []) > self._LINK_FOLD_MAX_PLANS:
+            return {"error": "invalid",
+                    "detail": f"plans 는 최대 {self._LINK_FOLD_MAX_PLANS}개"}
+        for spec in plans or []:
+            try:
+                plan = parse_plan(spec)
+            except (ValueError, AttributeError, TypeError) as e:
+                return {"error": "invalid", "detail": f"plans: {e}"}
+            if len(plan) > self._LINK_FOLD_MAX_FOLDS:
+                return {"error": "invalid", "detail":
+                        f"plans: 한 계획은 최대 {self._LINK_FOLD_MAX_FOLDS}번 접기"}
+            fold_plans[plan_name(plan)] = plan
+
+        engine = get_knowledge_graph_engine(namespace)
+        graph = engine.graph
+        chunks = get_chunk_store(namespace).all()
+        index = get_chunk_index(namespace)
+
+        all_links = evidence_links(graph, chunks)
+        links = sample_links(all_links, max_links)
+        known: Dict[str, set] = {}
+        for node_id, chunk_id in all_links:     # 표본이 아니라 전체에서
+            known.setdefault(node_id, set()).add(chunk_id)
+
+        def knn_ranker(node_id: str, chunk_id: str, limit: int) -> List[str]:
+            text = compose_node_text(node_id, dict(graph.nodes[node_id]))
+            return chunk_hits_to_ids(index.search(text, top_k=limit))
+
+        latencies: Dict[str, List[float]] = {}
+
+        def timed(name: str, fn):
+            bucket = latencies.setdefault(name, [])
+
+            def wrapped(node_id: str, chunk_id: str, limit: int) -> List[str]:
+                t0 = _time.perf_counter()
+                try:
+                    return fn(node_id, chunk_id, limit)
+                finally:
+                    bucket.append((_time.perf_counter() - t0) * 1000)
+            return wrapped
+
+        # 융합이 있으면 구성원을 예산의 몇 배 깊이로 **한 번만** 부르고, 단독
+        # 행과 융합이 그 순위를 나눠 쓴다. 깊게 물어도 순위는 같고(둘 다 정렬 후
+        # 절단이다) 예산은 평가기가 자르므로 단독 행의 숫자는 달라지지 않는다.
+        fuse = "rrf" in methods
+        factor = self._LINK_FUSION_POOL_FACTOR if (fuse or fuse_knn) else 1
+
+        def shared(name: str, fn):
+            cache: Dict[tuple, List[str]] = {}
+            inner = timed(name, fn)
+
+            def wrapped(node_id: str, chunk_id: str, limit: int) -> List[str]:
+                key = (node_id, chunk_id)
+                if key not in cache:
+                    cache[key] = inner(node_id, chunk_id, limit * factor)
+                return cache[key]
+            return wrapped
+
+        knn_shared = shared("knn", knn_ranker)
+        ppr_shared = shared("ppr", make_ppr_ranker(graph, chunks))
+        rankers = {}
+        if "knn" in methods:
+            rankers["knn"] = knn_shared
+        if "ppr" in methods:
+            rankers["ppr"] = ppr_shared
+        if fuse:
+            # 구성원이 이미 깊게 냈으므로 융합 쪽 배수는 1
+            rankers["rrf"] = make_fused_ranker([knn_shared, ppr_shared],
+                                               k=RRF_K)
+
+        # 추가 행의 이름 → {plan, strict, members}. 기록 순서도 이 순서다.
+        extra: Dict[str, Dict[str, Any]] = {}
+        for suffix, is_strict in [("", False)] + ([("|strict", True)] if strict else []):
+            if is_strict and "ppr" in methods:
+                rankers["ppr" + suffix] = timed("ppr" + suffix, make_ppr_ranker(
+                    graph, chunks, strict=True))
+                extra["ppr" + suffix] = {"strict": True}
+            for name, plan in fold_plans.items():
+                try:
+                    fold_ranker = make_fold_ranker(graph, chunks, plan,
+                                                   strict=is_strict)
+                except ValueError as e:     # 이 그래프에 없는 술어 등
+                    return {"error": "invalid", "detail": f"plans: {e}"}
+                fold_shared = shared(name + suffix, fold_ranker)
+                rankers[name + suffix] = fold_shared
+                extra[name + suffix] = {"plan": plan, "strict": is_strict}
+                if fuse_knn:
+                    fused = "knn+" + name + suffix
+                    rankers[fused] = make_fused_ranker([knn_shared, fold_shared],
+                                                       k=RRF_K)
+                    extra[fused] = {"plan": plan, "strict": is_strict,
+                                    "members": ["knn", name + suffix]}
+
+        with count_embeds() as embed_calls:     # 임베딩은 kNN 만 (융합도 그걸 쓴다)
+            result = evaluate_links(links, rankers, budget, known=known,
+                                    total_chunks=len(chunks))
+
+        gfp = graph_fingerprint(graph, chunks)
+        base_fp = config_fingerprint(namespace)
+        run_id = f"lp-{_dt.now():%Y%m%d%H%M%S}"
+        exp_store = get_experiment_store(namespace)
+        sample = {"links_total": len(all_links), "links_sampled": len(links)}
+        records: List[Dict[str, Any]] = []
+        def _p50(name: str) -> Optional[float]:
+            # 첫 호출은 모델·색인 적재를 짊어진다 — 러너와 같은 규칙으로 뺀다
+            body = latencies.get(name) or []
+            body = body[1:] if len(body) > 1 else body
+            return round(statistics.median(body), 2) if body else None
+
+        for method in list(methods) + list(extra):
+            metrics = result["methods"][method]
+            meta = extra.get(method, {})
+            plan = meta.get("plan")
+            members = meta.get("members") or (["knn", "ppr"] if method == "rrf" else None)
+            if members:
+                # 융합의 비용 = 구성원을 다 부르는 비용 (순위 합치기는 무시할 만하다)
+                parts = [_p50(m) for m in members]
+                latency = round(sum(parts), 2) if None not in parts else None
+            else:
+                latency = _p50(method)
+            uses_knn = method == "knn" or "knn" in (members or [])
+            entry = {
+                "run_id": run_id, "namespace": namespace,
+                "layer": "link_prediction", "actor": actor,
+                "axes": {"method": method,
+                         **({"plan": PLAN_SEPARATOR.join(plan), "folds": len(plan)}
+                            if plan else {}),
+                         **({"strict": True} if meta.get("strict") else {})},
+                "config": {**base_fp, "method": method, "budget": budget,
+                           "fold_keep": DEFAULT_KEEP if plan else None,
+                           "max_links": max_links,
+                           "damping": DEFAULT_DAMPING
+                           if method.split("|")[0] in ("ppr", "rrf") else None,
+                           **({"rrf_k": RRF_K, "fusion_pool_factor": factor,
+                               "members": members} if members else {})},
+                "graph": gfp,
+                "sample": sample,
+                "metrics": metrics,
+                "cost": {
+                    "latency_ms_p50": latency,
+                    "embed_calls": len(embed_calls) if uses_knn else 0,
+                    "llm_calls": 0,
+                },
+                "warnings": sample_warnings(int(metrics.get("n") or 0)),
+            }
+            exp_store.record(entry)
+            records.append(entry)
+
+        return {"namespace": namespace, "run_id": run_id, "budget": budget,
+                "sample": sample, "records": records}
 
     def recommend_retrieval_config(self, namespace: str,
                                    quality: str = "mrr",
@@ -2216,9 +2438,13 @@ class OntologyBuilderService:
                 continue
             graph.add_edge(subject, obj, predicate=predicate,
                            source=stored.source, chunk_id=stored.chunk_id)
+            # 근거 문단 id 를 저장소에도 남긴다 — 메모리 그래프에만 두면
+            # 저장소에서 다시 읽은 뒤에는 그 관계가 어느 문단에서 나왔는지 모른다
             self._pg_apply(namespace,
-                           lambda s, a=subject, p=predicate, o=obj:
-                           s.add_edge(namespace, a, p, o))
+                           lambda s, a=subject, p=predicate, o=obj,
+                           at={"source": stored.source,
+                               "chunk_id": stored.chunk_id}:
+                           s.add_edge(namespace, a, p, o, at))
             reviews.record(action="relation_approve", node_id=subject,
                            after={"predicate": predicate, "target": obj,
                                   "chunk_id": stored.chunk_id,
@@ -2233,6 +2459,94 @@ class OntologyBuilderService:
                 "skipped": skipped,
                 # 엣지는 노드 텍스트를 바꾸지 않는다 → 색인 그대로 유효
                 "reindex_required": False}
+
+    def _approved_relation_records(self, namespace: str) -> Dict[tuple, Dict[str, str]]:
+        """검수 기록의 관계 승인 → {(주어, 술어, 목적어): {chunk_id, quote, subject, object}}.
+
+        키의 두 끝은 재분류 기록을 따라간 지금의 id 다(기록에는 승인 당시 id 가
+        남아 있다). 같은 관계의 기록이 여럿이면 나중 것이 이긴다. 문단 id 가 없는
+        기록은 뺀다."""
+        from ..core.review_store import get_review_store
+        reviews = get_review_store(namespace)
+        out: Dict[tuple, Dict[str, str]] = {}
+        for ev in reversed(reviews.history(limit=10 ** 9)):   # 오래된 것부터
+            if ev.get("action") != "relation_approve":
+                continue
+            after = ev.get("after") or {}
+            subject, obj = ev.get("node_id") or "", after.get("target") or ""
+            predicate, chunk_id = after.get("predicate") or "", after.get("chunk_id") or ""
+            if not (subject and obj and predicate and chunk_id):
+                continue
+            key = (reviews.reclassify_target(subject) or subject, predicate,
+                   reviews.reclassify_target(obj) or obj)
+            out.pop(key, None)
+            out[key] = {"chunk_id": chunk_id, "quote": after.get("evidence_quote") or "",
+                        "subject": subject, "object": obj}
+        return out
+
+    def backfill_relation_evidence(self, namespace: str, dry_run: bool = True,
+                                   actor: str = "") -> Optional[Dict[str, Any]]:
+        """이미 승인된 관계에 근거 문단 id 를 채운다 — LLM 0콜, dry_run 기본.
+
+        출처는 검수 기록(relation_approve 의 after.chunk_id)뿐이다. 기록이 없는
+        관계는 건드리지 않는다. 지금 없는 관계는 되살리지 않고, 사라진 문단은
+        가리키지 않으며, 이미 다른 문단 id 가 있으면 덮어쓰지 않는다.
+        같은 관계의 기록이 여럿이면 나중 것이 이긴다."""
+        if not self._namespace_exists(namespace):
+            return None
+        from ..core import graph_store
+        from ..core.chunk_store import get_chunk_store
+        from ..core.review_store import get_review_store
+        from ..engines.knowledge_graph_clean import get_knowledge_graph_engine
+        if graph_store.aicoach_source(namespace):
+            return {"error": "unsupported",
+                    "detail": "aicoach 저장소는 관계 속성을 저장하지 않는다"}
+
+        engine = get_knowledge_graph_engine(namespace)
+        graph = engine.graph
+        chunks = get_chunk_store(namespace)
+        reviews = get_review_store(namespace)
+
+        filled: List[Dict[str, Any]] = []
+        skipped: List[Dict[str, Any]] = []
+        for (subject, predicate, obj), rec in self._approved_relation_records(namespace).items():
+            chunk_id = rec["chunk_id"]
+            row: Dict[str, Any] = {"subject": subject, "predicate": predicate,
+                                   "object": obj, "chunk_id": chunk_id}
+            if (subject, obj) != (rec["subject"], rec["object"]):
+                # 재분류로 id 가 바뀐 관계 — 기록에 적힌 이름을 함께 보인다
+                row["recorded_as"] = {"subject": rec["subject"], "object": rec["object"]}
+            attrs = next((a for a in (graph.get_edge_data(subject, obj)
+                                      or {}).values()
+                          if a.get("predicate") == predicate), None)
+            if attrs is None:
+                skipped.append({**row, "reason": "edge_missing"}); continue
+            have = attrs.get("chunk_id")
+            if have:
+                skipped.append({**row, "reason": "already_set" if have == chunk_id
+                                else "conflict"}); continue
+            stored = chunks.get(chunk_id)
+            if stored is None:
+                skipped.append({**row, "reason": "chunk_missing"}); continue
+            filled.append(row)
+            if dry_run:
+                continue
+            at = {"chunk_id": chunk_id, "source": stored.source}
+            attrs["chunk_id"] = chunk_id
+            attrs.setdefault("source", stored.source)
+            self._pg_apply(namespace,
+                           lambda s, a=subject, p=predicate, o=obj, at=at:
+                           s.set_edge_attrs(namespace, a, p, o, at))
+            reviews.record(action="relation_evidence_backfill", node_id=subject,
+                           after={"predicate": predicate, "target": obj,
+                                  "chunk_id": chunk_id},
+                           actor=actor or "admin", source=stored.source)
+
+        if not dry_run and filled:
+            engine.save_to_disk()
+        return {"namespace": namespace, "dry_run": bool(dry_run),
+                "filled": filled, "filled_total": len(filled),
+                "skipped": skipped, "reindex_required": False}
 
     def reject_relations(self, namespace: str,
                          relations: List[Dict[str, Any]],
@@ -4793,7 +5107,8 @@ class OntologyBuilderService:
             namespace, predicate=predicate, source_type=source_type, target_type=target_type)
 
     def list_neighbors(self, namespace: str, node_id: str,
-                       limit: int = 60) -> Optional[Dict[str, Any]]:
+                       limit: int = 60,
+                       evidence: bool = False) -> Optional[Dict[str, Any]]:
         """앵커 노드의 이웃 서브그래프 — 3D '앵커→이웃 확장'의 기반 원시연산.
 
         전체 그래프를 절대 읽지 않는다: 앵커의 out/in 엣지만 순회하므로
@@ -4807,8 +5122,40 @@ class OntologyBuilderService:
         """
         if not self._namespace_exists(namespace):
             return None
-        return self._graph_store(namespace).list_neighbors(
-            namespace, node_id, limit=limit)
+        if not evidence:
+            return self._graph_store(namespace).list_neighbors(
+                namespace, node_id, limit=limit)
+        result = self._graph_store(namespace).list_neighbors(
+            namespace, node_id, limit=limit, evidence=True)
+        return self._attach_link_evidence(namespace, result)
+
+    def _attach_link_evidence(self, namespace: str,
+                              result: Dict[str, Any]) -> Dict[str, Any]:
+        """관계마다 그 관계가 나온 문단을 붙인다 (source_chunk: id·text·source).
+
+        관계에 문단 id 가 기록돼 있을 때만 붙인다. 두 끝이 같은 문단에 함께
+        나온다는 것은 근거가 아니므로 추측하지 않는다. 문단이 사라졌으면
+        관계는 그대로 두고 근거만 없다."""
+        links = result.get("links") if isinstance(result, dict) else None
+        if not links:
+            return result
+        from ..core.chunk_store import get_chunk_store
+        chunks = get_chunk_store(namespace)
+        records = None                       # 근거가 붙는 관계가 있을 때만 기록을 읽는다
+        for link in links:
+            chunk_id = link.pop("chunk_id", None)
+            stored = chunks.get(chunk_id) if chunk_id else None
+            if stored is None:
+                continue
+            link["source_chunk"] = {"id": stored.chunk_id, "text": stored.text,
+                                    "source": stored.source}
+            if records is None:
+                records = self._approved_relation_records(namespace)
+            rec = records.get((link["source"], link["predicate"], link["target"]))
+            # 인용은 승인 때 그 문단에서 확인된 것만 — 다른 문단에 대한 인용은 싣지 않는다
+            if rec and rec["chunk_id"] == stored.chunk_id and rec["quote"]:
+                link["source_chunk"]["quote"] = rec["quote"]
+        return result
 
     def create_node(self, namespace: str, node_type: str, name: str,
                     definition: str = "", aliases: Optional[List[str]] = None,
@@ -4894,7 +5241,9 @@ class OntologyBuilderService:
 
         store = get_chunk_store(namespace)
         replaced = store.delete_by_source(source)
-        chunks = segment(text, mode="auto", source=source)
+        # 버리지 않는다(drop_noise=False) — 본문은 청크를 이어 되읽는다. 버린 조각은 사라진 절이 된다
+        # (2026-12-20: '·' 가 많은 요구사항 절이 목차로 읽혀 빠졌다)
+        chunks = segment(text, mode="auto", source=source, drop_noise=False)
         for chunk in chunks:
             store.add(chunk, node_ids=[node_id] if node_id else (),
                       meta={"ingest": "text"})

@@ -16,6 +16,7 @@ Design notes:
 """
 
 import os
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Callable, Dict, List, Optional
@@ -259,6 +260,7 @@ def _build_embed_fn(model_id: str) -> Optional[EmbedFn]:
 # 3번 로드했다(각 3.5s + 메모리). 채널을 둘로 나누면 그 낭비가 곱절이 된다.
 # 실패(None)도 캐시한다 — 매 질의마다 수 초짜리 로드를 재시도하면 안 된다.
 _embedders: Dict[str, Optional[EmbedFn]] = {}
+_embedders_lock = threading.Lock()
 
 # ─── embed 콜 카운터 (실험 하네스 Phase 1) ──────────────────────────
 #
@@ -308,7 +310,10 @@ def get_embed_fn(model_id: Optional[str] = None) -> Optional[EmbedFn]:
     """모델별 공유 임베더. model_id 미지정이면 노드 채널 모델."""
     key = (model_id or resolve_node_model()).strip() or resolve_node_model()
     if key not in _embedders:
-        _embedders[key] = _build_embed_fn(key)
+        # 같은 모델을 동시에 처음 찾으면 한 번만 올린다 — 모델 하나가 수 GB·십여 초다(2026-12-09).
+        with _embedders_lock:
+            if key not in _embedders:
+                _embedders[key] = _build_embed_fn(key)
     raw = _embedders[key]
     if raw is None:
         return None

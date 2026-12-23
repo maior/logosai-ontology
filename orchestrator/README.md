@@ -345,7 +345,7 @@ registry.register(AgentRegistryEntry(
 ### 통합 테스트 실행
 
 ```bash
-cd /Users/maior/Development/skku/Logos
+cd <저장소를 담은 폴더>
 source .venv/bin/activate
 python ontology/orchestrator/test_orchestrator.py
 ```

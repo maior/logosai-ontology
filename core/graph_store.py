@@ -80,9 +80,35 @@ def pg_backed(namespace: str) -> bool:
     return choice == "postgres" or namespace in _pg_namespaces()
 
 
+def pg_namespace_present(namespace: str) -> Optional[bool]:
+    """PG 에 이 네임스페이스의 노드가 하나라도 있는가. 물을 수 없으면 None(모름 ≠ 없음).
+
+    전역 postgres 모드에서는 pg_backed 가 모든 이름에 참이라 '있는 이름인가'를 가르지 못한다 —
+    읽기 관문(server/router)이 없는 이름을 통과시켜 조회만으로 이름이 생겼다 (2026-12-21 운영 실측)."""
+    from . import pg
+    try:
+        if not pg.available():
+            return None
+        with pg.connect() as conn, conn.cursor() as cur:
+            cur.execute(f"SELECT 1 FROM {pg.get_schema()}.node WHERE namespace=%s LIMIT 1", (namespace,))
+            return cur.fetchone() is not None
+    except Exception as e:
+        logger.warning(f"pg_namespace_present({namespace}): {e}")
+        return None
+
+
 # 컬럼으로 승격되는 노드/엣지 attrs — 나머지는 properties(jsonb)로 간다.
 _NODE_COLS = ("type", "name", "trust")
 _EDGE_COLS = ("predicate", "weight")
+
+
+def _link(source, target, predicate, chunk_id=None) -> Dict[str, Any]:
+    """이웃 조회의 관계 한 줄. chunk_id 는 그 관계가 나온 문단을 알 때만 싣는다 —
+    모르는 것을 빈 값으로 채우지 않는다(키 자체가 없다)."""
+    link = {"source": source, "target": target, "predicate": predicate}
+    if chunk_id:
+        link["chunk_id"] = chunk_id
+    return link
 
 
 def _content_hash(*parts) -> str:
@@ -281,7 +307,8 @@ class GraphStore:
                    target_type=None) -> Dict[str, Any]:
         raise NotImplementedError
 
-    def list_neighbors(self, namespace, node_id, limit=60) -> Dict[str, Any]:
+    def list_neighbors(self, namespace, node_id, limit=60,
+                       evidence=False) -> Dict[str, Any]:
         raise NotImplementedError
 
     def node_detail(self, namespace, node_id) -> Optional[Dict[str, Any]]:
@@ -425,7 +452,8 @@ class InMemoryGraphStore(GraphStore):
         return {"namespace": namespace, "predicate": predicate,
                 "total": len(edges), "edges": edges}
 
-    def list_neighbors(self, namespace, node_id, limit=60) -> Dict[str, Any]:
+    def list_neighbors(self, namespace, node_id, limit=60,
+                       evidence=False) -> Dict[str, Any]:
         graph = self.graph
         if node_id not in graph:
             return {"error": "node_not_found", "detail": node_id}
@@ -434,13 +462,13 @@ class InMemoryGraphStore(GraphStore):
         seen = set()
         raw_links: List[Dict[str, Any]] = []
         for _, t, a in graph.out_edges(node_id, data=True):
-            raw_links.append({"source": node_id, "target": t,
-                              "predicate": a.get("predicate", "")})
+            raw_links.append(_link(node_id, t, a.get("predicate", ""),
+                                   a.get("chunk_id") if evidence else None))
             if t != node_id and t not in seen:
                 seen.add(t); neighbor_ids.append(t)
         for s, _, a in graph.in_edges(node_id, data=True):
-            raw_links.append({"source": s, "target": node_id,
-                              "predicate": a.get("predicate", "")})
+            raw_links.append(_link(s, node_id, a.get("predicate", ""),
+                                   a.get("chunk_id") if evidence else None))
             if s != node_id and s not in seen:
                 seen.add(s); neighbor_ids.append(s)
 
@@ -712,7 +740,8 @@ class PostgresGraphStore(GraphStore):
         return {"namespace": namespace, "predicate": predicate,
                 "total": len(edges), "edges": edges}
 
-    def list_neighbors(self, namespace, node_id, limit=60) -> Dict[str, Any]:
+    def list_neighbors(self, namespace, node_id, limit=60,
+                       evidence=False) -> Dict[str, Any]:
         s = self.schema
         with self._pg.connect() as conn, conn.cursor() as cur:
             cur.execute(f"SELECT 1 FROM {s}.node WHERE namespace=%s AND node_id=%s",
@@ -721,22 +750,24 @@ class PostgresGraphStore(GraphStore):
                 return {"error": "node_not_found", "detail": node_id}
 
             # out 먼저, 그다음 in — 인메모리의 삽입 순서·중복 제거를 재현
-            cur.execute(f"SELECT target_id, predicate FROM {s}.edge "
+            # 근거 문단 id 는 properties 에 산다 — 요청했을 때만 읽는다
+            ev = ", properties->>'chunk_id'" if evidence else ", NULL"
+            cur.execute(f"SELECT target_id, predicate{ev} FROM {s}.edge "
                         f"WHERE namespace=%s AND source_id=%s", (namespace, node_id))
             out_rows = cur.fetchall()
-            cur.execute(f"SELECT source_id, predicate FROM {s}.edge "
+            cur.execute(f"SELECT source_id, predicate{ev} FROM {s}.edge "
                         f"WHERE namespace=%s AND target_id=%s", (namespace, node_id))
             in_rows = cur.fetchall()
 
             neighbor_ids: List[str] = []
             seen = set()
             raw_links: List[Dict[str, Any]] = []
-            for t, pred in out_rows:
-                raw_links.append({"source": node_id, "target": t, "predicate": pred or ""})
+            for t, pred, cid in out_rows:
+                raw_links.append(_link(node_id, t, pred or "", cid))
                 if t != node_id and t not in seen:
                     seen.add(t); neighbor_ids.append(t)
-            for src, pred in in_rows:
-                raw_links.append({"source": src, "target": node_id, "predicate": pred or ""})
+            for src, pred, cid in in_rows:
+                raw_links.append(_link(src, node_id, pred or "", cid))
                 if src != node_id and src not in seen:
                     seen.add(src); neighbor_ids.append(src)
 
@@ -960,6 +991,21 @@ class PostgresGraphStore(GraphStore):
                  json.dumps(props, ensure_ascii=False)))
             conn.commit()
 
+    def set_edge_attrs(self, namespace, source, predicate, target, attrs):
+        """있는 관계의 properties 에 attrs 를 합친다. 없는 관계는 만들지 않는다
+        (add_edge 는 충돌 시 아무것도 안 하므로 기존 관계를 고칠 길이 없었다)."""
+        import json
+        s = self.schema
+        props = {k: v for k, v in (attrs or {}).items() if k not in _EDGE_COLS}
+        if not props:
+            return
+        with self._pg.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE {s}.edge SET properties = COALESCE(properties,'{{}}'::jsonb) || %s::jsonb"
+                f" WHERE namespace=%s AND source_id=%s AND predicate=%s AND target_id=%s",
+                (json.dumps(props, ensure_ascii=False), namespace, source, predicate, target))
+            conn.commit()
+
     def delete_edge(self, namespace, source, predicate, target):
         s = self.schema
         with self._pg.connect() as conn, conn.cursor() as cur:
@@ -1033,6 +1079,10 @@ class AicoachGraphStore(InMemoryGraphStore):
                 f"VALUES(%s,%s,%s,%s) ON CONFLICT (subject,predicate,object) DO NOTHING",
                 (source, predicate, target, (attrs or {}).get("source")))
             conn.commit()
+
+    def set_edge_attrs(self, namespace, source, predicate, target, attrs):
+        # kg_edge 에는 properties 칸이 없다 — 조용히 넘기면 '저장됐다'로 읽힌다
+        raise NotImplementedError("aicoach kg_edge 는 관계 속성을 저장하지 않는다")
 
     def delete_edge(self, namespace, source, predicate, target):
         if not self._write_ok("delete_edge"):

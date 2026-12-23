@@ -16,7 +16,7 @@ from loguru import logger
 
 from ..core.llm_provider import (DEFAULT_EXTRACTION_MODEL, DEFAULT_MODELS,
                                  PROVIDERS, resolve_provider)
-from .extractor import (LLMFn, build_extraction_prompt,
+from .extractor import (LLMFn, build_extraction_prompt, normalize_output_language,
                         build_schema_proposal_prompt, parse_llm_json)
 from .models import BuilderSchema, BuildReport, Chunk
 from .segmenter import segment
@@ -107,7 +107,11 @@ class OntologyBuilder:
         topic_top_k: int = 6,
         quality_gate: Optional[bool] = None,
         image_assets: Optional[bool] = None,
+        extract_scope: Optional[bool] = None,
+        output_language: Optional[str] = None,  # None | "source" | 언어 이름
     ):
+        # 정의·별칭을 쓸 언어. 잘못된 값은 추출을 시작하기 전에 거절한다.
+        self.output_language = normalize_output_language(output_language)
         if kg is None:
             from ..engines.knowledge_graph_clean import get_knowledge_graph_engine
             kg = get_knowledge_graph_engine(namespace)
@@ -137,6 +141,13 @@ class OntologyBuilder:
                 "ONTOLOGY_IMAGE_ASSETS", "").strip().lower() in (
                     "1", "true", "yes", "on")
         self.image_assets = bool(image_assets)
+        # 추출 범위(참고문헌·반복 문구를 모델에 보내지 않는다) — **기본 off**.
+        # 논문 코퍼스에서 측정했고, 약관 등 다른 코퍼스에서는 재지 않았다.
+        if extract_scope is None:
+            extract_scope = os.environ.get(
+                "ONTOLOGY_EXTRACT_SCOPE", "").strip().lower() in (
+                    "1", "true", "yes", "on")
+        self.extract_scope = bool(extract_scope)
         # 검수 묘비 저장소 (검수 루프). 기본 on — 검수자가 거절한 오추출이
         # 재빌드에서 조용히 부활하면 검수의 의미가 없다. 검수를 쓰지 않는
         # 소비자(대량 마이그레이션 등)만 check_tombstones=False 로 끈다.
@@ -443,11 +454,17 @@ class OntologyBuilder:
                 self.kg.graph, self.chunk_store, source)
 
     async def _extract_one(self, report: BuildReport, chunk, source: str,
-                           trust: str = "") -> None:
-        """한 청크 LLM 추출 → 병합. 실패는 카운트만 하고 넘긴다."""
+                           trust: str = "",
+                           text: Optional[str] = None) -> None:
+        """한 청크 LLM 추출 → 병합. 실패는 카운트만 하고 넘긴다.
+
+        text 가 주어지면 그것을 모델에 보낸다(추출 범위가 다듬은 텍스트).
+        저장되는 청크는 언제나 원문 chunk 다."""
         try:
             raw_response = await self._call_llm_with_retry(
-                build_extraction_prompt(self.schema, chunk.text))
+                build_extraction_prompt(
+                    self.schema, chunk.text if text is None else text,
+                    output_language=self.output_language))
             parsed = parse_llm_json(raw_response)
         except Exception as e:
             report.chunks_failed += 1
@@ -457,16 +474,31 @@ class OntologyBuilder:
             report.chunks_failed += 1
             return
         extraction = clean_extraction(parsed, self.schema)
+        report.relations_off_signature += extraction.dropped_signature
         await self._merge(report, extraction, chunk, trust=trust)
         report.chunks_processed += 1
 
     async def _extract_exhaustive(self, report: BuildReport, chunks, source: str,
                                   trust: str = "") -> None:
         """전 청크 추출(기본) — 완전하지만 무겁다."""
+        plan = None
+        if self.extract_scope:
+            from .extract_scope import plan_scope
+            plan = plan_scope([c.text for c in chunks])
         for i, chunk in enumerate(chunks):
             self._progress(stage="extract", current=i + 1, total=len(chunks),
                            source=source)
-            await self._extract_one(report, chunk, source, trust=trust)
+            if plan is None:
+                await self._extract_one(report, chunk, source, trust=trust)
+                continue
+            text, reason = plan[i]
+            if text is None:
+                # 모델에 보내지 않는다. 원문은 저장해 검색·인용에 남긴다.
+                report.chunks_out_of_scope += 1
+                report.scope_reasons[reason] = report.scope_reasons.get(reason, 0) + 1
+                self._store_chunk(chunk, [], trust=trust, report=report)
+                continue
+            await self._extract_one(report, chunk, source, trust=trust, text=text)
 
     async def _extract_topic(self, report: BuildReport, chunks, source: str,
                              trust: str = "") -> None:
@@ -543,7 +575,7 @@ class OntologyBuilder:
             return []
 
     def _store_chunk(self, chunk: Chunk, node_ids, trust: str = "",
-                     report: Optional[BuildReport] = None) -> None:
+                     report: Optional[BuildReport] = None) -> Optional[str]:
         """원문 청크 + 이 청크에서 나온 노드들을 저장한다 (축 2).
 
         저장 실패가 빌드를 죽이면 안 된다 — 추출은 이미 끝났고 LLM 비용도
@@ -555,13 +587,33 @@ class OntologyBuilder:
         조용한 강등을 만들지 않는다.
         """
         if not self.store_chunks or self.chunk_store is None:
-            return
+            return None
         if report is not None:
             trust = self.resolve_chunk_trust(chunk, trust, report)
         try:
-            self.chunk_store.add(chunk, node_ids, trust=trust)
+            return self.chunk_store.add(chunk, node_ids, trust=trust)
         except Exception as e:
             logger.warning(f"⚠️ Chunk store write failed ({chunk.source}): {e}")
+            return None
+
+    def _relation_evidence(self, existing: Dict[str, Any], predicate: str,
+                           chunk_id: Optional[str]) -> Dict[str, Any]:
+        """이 관계에 적을 근거 문단 — 없으면 빈 dict.
+
+        문단이 실제로 저장됐을 때만 적는다. 관계가 이미 살아 있는 문단을
+        가리키면 그대로 둔다(사람이 승인한 근거일 수 있고, add_relation 은 넘긴
+        속성으로 기존 값을 덮는다). 사라진 문단을 가리키면 바꾼다."""
+        if not chunk_id:
+            return {}
+        have = next((a.get("chunk_id") for a in existing.values()
+                     if a.get("predicate") == predicate), None)
+        if have and have != chunk_id:
+            try:
+                if self.chunk_store.get(have) is not None:
+                    return {}
+            except Exception:
+                return {}
+        return {"chunk_id": chunk_id}
 
     def _remap_reclassified(self, node_id: str, report=None) -> str:
         """재분류된 id 를 새 id 로 재지도한다 — 묘비의 자매 (P-4, 2026-08-03).
@@ -700,6 +752,11 @@ class OntologyBuilder:
             if is_new:
                 report.entities_added += 1
 
+        # 문단을 관계보다 먼저 저장한다 — 관계가 그 문단 id 를 근거로 갖는다
+        # (name_to_id 는 위 개체 루프에서 끝났고 관계 루프는 바꾸지 않는다)
+        chunk_id = self._store_chunk(chunk, list(name_to_id.values()), trust=trust,
+                                     report=report)
+
         for relation in extraction.relations:
             # validator 가 관계 양끝이 추출 개체임을 보장하므로, 여기서
             # name_to_id 에 없다는 것은 정확히 "묘비로 건너뛰어졌다"는 뜻이다
@@ -713,12 +770,10 @@ class OntologyBuilder:
                           for attrs in existing.values())
             await self.kg.add_relationship(
                 subject_id, object_id, relation["predicate"],
-                {"source": chunk.source})
+                {"source": chunk.source,
+                 **self._relation_evidence(existing, relation["predicate"], chunk_id)})
             if not already:
                 report.relations_added += 1
-
-        self._store_chunk(chunk, list(name_to_id.values()), trust=trust,
-                          report=report)
 
         self._progress(stage="merge", source=chunk.source,
                        entities=len(extraction.entities),

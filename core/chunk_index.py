@@ -18,6 +18,7 @@ Chunk index — 원문 청크에 대한 의미/하이브리드 검색.
 파생 데이터고, 원문은 저장소에 이미 있다.
 """
 
+import threading
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from loguru import logger
@@ -44,6 +45,8 @@ class ChunkIndex:
         self._backend_override = backend_override
         self._backend = backend
         self._indexed: Dict[str, str] = {}  # chunk_id → 인덱싱된 본문
+        # 첫 검색이 동시에 여럿 와도 색인은 하나만 만든다 — 없으면 각자 전체를 임베딩한다(2026-12-09).
+        self._build_lock = threading.RLock()
 
     # ─── 백엔드 ──────────────────────────────────────────────────────
 
@@ -93,21 +96,22 @@ class ChunkIndex:
         """
         if not self._has_embedder():
             return 0
-        indexed = 0
-        for stored in self.store.all():
-            if self._indexed.get(stored.chunk_id) == stored.text:
-                continue
-            if self.backend.upsert(stored.chunk_id, stored.text, CHUNK_TYPE):
-                self._indexed[stored.chunk_id] = stored.text
-                indexed += 1
-        if indexed:
-            logger.info(f"🔎 Chunk index refreshed: +{indexed} chunks "
-                        f"(total {len(self._indexed)})")
-            # 새로 임베딩한 게 있으면 디스크에 내린다 — 다음 프로세스는 로드만
-            # 하고 재임베딩하지 않는다(build-once). npy tier 만 save_to_disk 보유.
-            if hasattr(self.backend, "save_to_disk"):
-                self.backend.save_to_disk()
-        return indexed
+        with self._build_lock:
+            indexed = 0
+            for stored in self.store.all():
+                if self._indexed.get(stored.chunk_id) == stored.text:
+                    continue
+                if self.backend.upsert(stored.chunk_id, stored.text, CHUNK_TYPE):
+                    self._indexed[stored.chunk_id] = stored.text
+                    indexed += 1
+            if indexed:
+                logger.info(f"🔎 Chunk index refreshed: +{indexed} chunks "
+                            f"(total {len(self._indexed)})")
+                # 새로 임베딩한 게 있으면 디스크에 내린다 — 다음 프로세스는 로드만
+                # 하고 재임베딩하지 않는다(build-once). npy tier 만 save_to_disk 보유.
+                if hasattr(self.backend, "save_to_disk"):
+                    self.backend.save_to_disk()
+            return indexed
 
     def forget(self, chunk_ids: Iterable[str]) -> int:
         """지운 청크를 인덱스에서도 내린다. 남겨 두면 top_k 자리를 잔재가 차지한다."""

@@ -148,3 +148,33 @@ def test_delete_route_wires_to_service(svc):
                  params={"source": "ADR-004@v1", "actor": "person:kim"})
     assert r.status_code == 200 and r.json()["removed"] >= 3
     assert c.delete("/api/v1/ontology/graphs/nope_ns/documents/text", params={"source": "x"}).status_code == 404
+
+
+# ── 본문 저장은 버리지 않는다 (2026-12-20) ─────────────
+# 분할기는 목차·쪽번호 조각을 버린다(PDF 빌드용). 그 규칙이 '·' 10개 이상을 목차 점선으로 읽어
+# PRD 의 요구사항 절("조립·파싱", "수신·발신" …)을 통째로 버렸다 — 읽는 쪽은 그 자리를 빈 줄 1,300개로 받았다.
+DOTTY = ("# PRD\n\n## 개요\n잔액조회 한 쌍을 옮긴다.\n\n## 요구사항\n"
+         + "\n".join(f"- **R-70{i:02d} (조립·파싱)** 요청·응답 전문을 조립·파싱한다." for i in range(1, 6))
+         + "\n\n## 목차 같은 절\n1\n2\n3\n\n## 완료 기준\n모든 필드가 표에서 온다.\n")
+
+
+def _covered(text, chunks):
+    seen = [False] * len(text)
+    for c in chunks:
+        for i in range(c.char_start, c.char_end):
+            seen[i] = True
+    return "".join(ch for ch, ok in zip(text, seen) if ok)
+
+
+def test_ingest_text_keeps_every_section_even_ones_the_builder_would_call_noise(svc):
+    from ontology.builder.segmenter import segment
+    from ontology.core.chunk_store import get_chunk_store
+    dropped = _covered(DOTTY, segment(DOTTY, source="x"))
+    assert "R-7003" not in dropped                          # 대조군: 빌드용 기본 분할은 이 절을 버린다(그래서 이 시험이 잰다)
+    r = svc.ingest_text(svc.ns, source="PRD-9@v1", text=DOTTY, node_id="Document:ADR-004")
+    chunks = [c for c in get_chunk_store(svc.ns).all() if c.source == "PRD-9@v1"]
+    kept = _covered(DOTTY, chunks)
+    assert "".join(kept.split()) == "".join(DOTTY.split())  # 공백 말고는 한 글자도 빠지지 않는다
+    assert r["chunks"] == len(chunks)
+    for c in chunks:
+        assert DOTTY[c.char_start:c.char_end] == c.text

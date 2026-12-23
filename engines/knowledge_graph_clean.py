@@ -962,8 +962,10 @@ class KnowledgeGraphEngine(KnowledgeGraph):
             }
 
             tmp_path = save_path.with_suffix(".tmp")
+            # dumps(한 번에) — dump(f) 는 파이썬 인코더라 12MB 에 몇 배 느리고, 쓰기는 루프를 잡고 돈다 (2026-12-20)
+            text = json.dumps(checkpoint, ensure_ascii=False, default=str)
             with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(checkpoint, f, ensure_ascii=False, default=str)
+                f.write(text)
             os.replace(str(tmp_path), str(save_path))
 
             node_count = self.graph_engine.graph.number_of_nodes()

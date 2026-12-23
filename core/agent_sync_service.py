@@ -28,7 +28,7 @@ from loguru import logger
 
 # ACP Server agent directory
 # Path calculated relative to ontology/core/agent_sync_service.py
-_PROJECT_ROOT = Path(__file__).parent.parent.parent  # /Users/maior/Development/skku/Logos
+_PROJECT_ROOT = Path(__file__).parent.parent.parent
 DEFAULT_AGENTS_DIR = _PROJECT_ROOT / "acp_server" / "agents"
 DEFAULT_METADATA_FILE = _PROJECT_ROOT / "agents" / "config" / "agent_metadata.json"
 DEFAULT_ACP_CONFIG_FILE = _PROJECT_ROOT / "acp_server" / "configs" / "agents.json"

@@ -335,3 +335,19 @@ def test_version_string_matches_pyproject(pyproject):
         assert m.group(1) == declared, (
             f"__init__.py={m.group(1)} vs pyproject={declared} — 함께 올려야 한다"
         )
+
+
+# ── 확산 검색은 scipy 가 있어야 돈다 (2026-12-18) ─────────────────────────────
+# networkx 3.x 의 pagerank 는 scipy 로 계산한다. scipy 를 선언하지 않아 깨끗하게
+# 설치하면 확산 채널(graph_propagation)이 경고 한 줄만 남기고 늘 꺼져 있었다 —
+# 2.0.3 설치본 그대로 재현(확산 시험 17건 실패). 소스 트리에서는 개발 환경에
+# scipy 가 따로 깔려 있어 보이지 않았다.
+
+def _names(deps):
+    return {d.split(">=")[0].split("<")[0].split("[")[0].split("=")[0].strip().lower() for d in deps}
+
+
+def test_networkx_brings_scipy_for_pagerank(pyproject):
+    core = _names(pyproject["project"]["dependencies"])
+    assert "networkx" in core                     # 대조: 확산이 쓰는 networkx 는 필수 의존이다
+    assert "scipy" in core, "networkx.pagerank 는 scipy 가 필요하다 — 없으면 확산 채널이 조용히 꺼진다"

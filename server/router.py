@@ -12,17 +12,44 @@ POST /graphs/{namespace}/search   의미 검색
 
 import asyncio
 import functools
+import json
+from datetime import date, datetime, time as _time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 
 from .service import (COVERAGE_MIN_LEN, PROTECTED_NAMESPACES,
                       OntologyBuilderService)
 from ..builder.pipeline import PROVIDERS
 
-router = APIRouter()
+def _known_namespace_or_404(request: Request):
+    """읽기는 네임스페이스를 만들지 않는다 (2026-12-21).
+
+    GET 여덟 개(요약·data·map·export·dataset·review·consistency·health)가 관문 없이
+    엔진을 불러, 없는 이름을 조회만 해도 그 이름이 생겼다 — 같은 글 적재가 조회 전에는
+    404, 조회 후에는 200 이었다. 경로마다 넣으면 새 경로가 빠지므로 라우터에 한 번 건다.
+    쓰기(POST)는 그대로다: 만드는 길은 POST /admin/projects 와 빌드다.
+    PG 가 진실인 네임스페이스는 파일이 없을 수 있어 PG 에 행이 있는지 묻는다."""
+    namespace = request.path_params.get("namespace")
+    if namespace is None or request.method != "GET":
+        return
+    service = request.app.dependency_overrides.get(get_ontology_service, get_ontology_service)()
+    if service._namespace_exists(namespace):
+        return
+    from ..core import graph_store
+    if graph_store.aicoach_source(namespace):
+        return
+    # PG 가 진실이면 PG 에 묻는다. 물을 수 없을 때(None)는 막지 않는다 — 모름 ≠ 없음.
+    if graph_store.pg_backed(namespace) and graph_store.pg_namespace_present(namespace) is not False:
+        return
+    raise HTTPException(status_code=404, detail={
+        "error": "namespace_not_found", "namespace": namespace,
+        "hint": "POST /api/v1/ontology/admin/projects {\"name\": ...} 로 먼저 만든다"})
+
+
+router = APIRouter(dependencies=[Depends(_known_namespace_or_404)])
 
 
 # ── 읽기 전용 작업 스레드 (2026-10-05) ──────────────────────────────────
@@ -64,6 +91,29 @@ async def _graph_read(fn, namespace, *args, **kwargs):
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(_GRAPH_EXECUTOR, functools.partial(fn, namespace, *args, **kwargs))
 
+def _json_default(o):
+    if isinstance(o, (datetime, date, _time)):
+        return o.isoformat()
+    if isinstance(o, (set, frozenset, tuple)):
+        return list(o)
+    return str(o)
+
+
+def _json_bytes(obj) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=_json_default).encode("utf-8")
+
+
+async def _graph_read_json(fn, namespace, *args, **kwargs) -> Optional[Response]:
+    """큰 그래프 응답 — 읽기와 JSON 변환을 같은 작업 스레드에서 끝내고 바이트로 답한다 (2026-12-20).
+    dict 를 돌려주면 FastAPI 가 루프에서 jsonable_encoder 를 돌아 그동안 서버 전체가 멈춘다(실측: 바쁜 시간의 82%)."""
+    @functools.wraps(fn)
+    def work(ns, *a, **k):
+        out = fn(ns, *a, **k)
+        return None if out is None else _json_bytes(out)
+    body = await _graph_read(work, namespace, *args, **kwargs)
+    return None if body is None else Response(content=body, media_type="application/json")
+
+
 _service: Optional[OntologyBuilderService] = None
 
 
@@ -88,6 +138,10 @@ class BuildRequest(BaseModel):
     llm_base_url: Optional[str] = None   # openai_compatible(오픈소스 서버)용
     rebuild: bool = False                # true면 네임스페이스 그래프 초기화 후 빌드
     save: bool = True
+    # 참고문헌·반복 문구를 추출에서 뺀다 (None = 서버 환경변수 기본값, off)
+    extract_scope: Optional[bool] = None
+    # 정의·별칭을 쓸 언어: "source"(문서의 언어) 또는 언어 이름. None = 지시 없음
+    output_language: Optional[str] = Field(default=None, min_length=1, max_length=40)
 
 
 class DatasetRequest(BaseModel):
@@ -245,6 +299,8 @@ async def start_build(
         llm_provider=request.llm_provider,
         llm_base_url=request.llm_base_url,
         rebuild=request.rebuild,
+        extract_scope=request.extract_scope,
+        output_language=request.output_language,
     )
     return {"job_id": job_id, "status": "queued"}
 
@@ -298,8 +354,8 @@ async def get_graph_data(
     service: OntologyBuilderService = Depends(get_ontology_service),
 ):
     node_types = [x.strip() for x in types.split(",") if x.strip()] if types else None
-    return (await _graph_read(service.get_graph_data, namespace, limit=limit, include_attrs=attrs,
-                              offset=offset, node_types=node_types))
+    return (await _graph_read_json(service.get_graph_data, namespace, limit=limit, include_attrs=attrs,
+                                   offset=offset, node_types=node_types))
 
 
 @router.get("/namespaces")
@@ -876,6 +932,28 @@ async def approve_relations(
         actor=request.actor, dry_run=request.dry_run))
 
 
+class EvidenceBackfillRequest(BaseModel):
+    actor: str = ""
+    dry_run: bool = True
+
+
+@router.post("/graphs/{namespace}/review/relations/evidence-backfill")
+async def backfill_relation_evidence(
+    namespace: str,
+    request: EvidenceBackfillRequest,
+    service: OntologyBuilderService = Depends(get_ontology_service),
+):
+    """승인된 관계에 근거 문단 id 를 채운다 — 검수 기록에서만, dry_run 기본 True.
+    기록 없는 관계·사라진 관계·사라진 문단·이미 다른 문단이 있는 관계는 건드리지 않는다."""
+    _guard_protected_write(namespace)
+    result = service.backfill_relation_evidence(
+        namespace, dry_run=request.dry_run, actor=request.actor)
+    if result is None:
+        raise HTTPException(status_code=404,
+                            detail=f"namespace '{namespace}' not found")
+    return _unwrap_write(result)
+
+
 class RejectRelationItem(BaseModel):
     subject: str
     predicate: str
@@ -1230,6 +1308,33 @@ async def run_retrieval_experiments(
         actor=request.actor)))
 
 
+class LinkPredictionRequest(BaseModel):
+    budget: int = Field(10, ge=1, le=100)       # 방법마다 제안할 수 있는 청크 수
+    max_links: int = Field(200, ge=0, le=5000)  # 0 = 전량
+    methods: Optional[List[str]] = None         # None = random · knn · ppr · rrf
+    plans: Optional[List[str]] = None           # 접기 계획, 예: ["evid>struct"]
+    fuse_knn: bool = False                      # 계획마다 kNN 과의 융합 행 추가
+    strict: bool = False                        # 함께 인용한 개체 사이 선도 가린 행 추가
+    actor: str = "manual"
+
+
+@router.post("/graphs/{namespace}/experiments/link-prediction")
+async def run_link_prediction_baselines(
+    namespace: str,
+    request: LinkPredictionRequest,
+    service: OntologyBuilderService = Depends(get_ontology_service),
+):
+    """후보 생성 기준선 — 근거 링크를 가리고 같은 예산에서 되찾게 한다.
+
+    무작위(기대값) · 임베딩 kNN · PPR 확산 · 둘의 RRF 융합. 학습 없음, LLM 0콜. 레코드는
+    layer=link_prediction 으로 따로 쌓인다 (GET /experiments?layer=link_prediction).
+    """
+    return _unwrap_write((await _read(service.run_link_prediction_baselines,
+        namespace, budget=request.budget, max_links=request.max_links,
+        methods=request.methods, actor=request.actor, plans=request.plans,
+        fuse_knn=request.fuse_knn, strict=request.strict)))
+
+
 @router.get("/graphs/{namespace}/experiments")
 async def get_experiments(
     namespace: str,
@@ -1504,8 +1609,8 @@ async def list_edges(
     타입이 해석돼 실려온다. 술어를 '나열만' 하던 스키마에 관리 진입점을 준다."""
     # 올라온 네임스페이스는 메모리 그래프·그래프 차선(/data 와 같다), 아니면 종전 경로(첫 적재는 한 줄 차선)
     if _namespace_loaded(namespace):
-        result = await _graph_read(service.get_graph_edges, namespace, predicate=predicate,
-                                   source_type=source_type, target_type=target_type)
+        result = await _graph_read_json(service.get_graph_edges, namespace, predicate=predicate,
+                                        source_type=source_type, target_type=target_type)
     else:
         result = (await _read(service.list_edges, namespace, predicate=predicate,
                                     source_type=source_type, target_type=target_type))
@@ -1520,11 +1625,14 @@ async def list_neighbors(
     namespace: str,
     node_id: str = Query(...),
     limit: int = Query(default=60, ge=1, le=300),
+    evidence: bool = Query(default=False),
     service: OntologyBuilderService = Depends(get_ontology_service),
 ):
     """앵커 노드의 이웃 서브그래프 (앵커→이웃 확장 3D 기반). 비용은 그 노드의
-    차수에 비례 — 전체 그래프를 읽지 않는다. 이웃이 limit 초과면 truncated."""
-    result = (await _read(service.list_neighbors, namespace, node_id, limit=limit))
+    차수에 비례 — 전체 그래프를 읽지 않는다. 이웃이 limit 초과면 truncated.
+    evidence=true 면 근거 문단이 기록된 관계에 source_chunk 를 붙인다."""
+    result = (await _read(service.list_neighbors, namespace, node_id, limit=limit,
+                          evidence=evidence))
     if result is None:
         raise HTTPException(status_code=404,
                             detail=f"namespace '{namespace}' not found")

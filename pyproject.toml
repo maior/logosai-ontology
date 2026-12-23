@@ -1,7 +1,7 @@
 [project]
 name = "logosai-ontology"
-version = "2.0.3"
-description = "Knowledge-driven multi-agent orchestration with LLM-powered query analysis and intelligent agent selection"
+version = "2.0.4"
+description = "An ontology server that keeps the source passage behind what it knows: build, review and query knowledge graphs"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.11"
@@ -24,6 +24,7 @@ classifiers = [
 dependencies = [
     "loguru>=0.7.0",
     "networkx>=3.0",
+    "scipy>=1.10",       # networkx.pagerank 가 쓴다 — 없으면 확산 채널이 조용히 꺼진다 (2026-12-18)
     "numpy>=1.24",       # semantic_index / npy_backend / es_backend 가 모듈 레벨로 쓴다
     "pyyaml>=6.0",
     "aiohttp>=3.9.0",

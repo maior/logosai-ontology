@@ -380,7 +380,9 @@ class TestExportMapAPI:
         assert body["categories"].get("문화") and body["categories"].get("자연")
 
     def test_map_endpoint_empty_namespace(self, geo_client):
-        res = geo_client.get(f"/api/v1/ontology/graphs/{unique_ns()}/map")
+        ns = unique_ns()                                   # 만든 뒤 비어 있는 이름 — 없는 이름은 404 다(test_first_use)
+        assert geo_client.post("/api/v1/ontology/admin/projects", json={"name": ns}).status_code == 200
+        res = geo_client.get(f"/api/v1/ontology/graphs/{ns}/map")
         assert res.status_code == 200
         assert res.json()["geo"] == []
 
@@ -398,7 +400,9 @@ class TestExportMapAPI:
         assert "nodes" in res.json()
 
     def test_export_unknown_format_rejected(self, geo_client):
-        res = geo_client.get(f"/api/v1/ontology/graphs/{unique_ns()}/export?format=xml")
+        ns = unique_ns()
+        assert geo_client.post("/api/v1/ontology/admin/projects", json={"name": ns}).status_code == 200
+        res = geo_client.get(f"/api/v1/ontology/graphs/{ns}/export?format=xml")
         assert res.status_code in (400, 422)
 
     def test_build_accepts_provider_options(self, geo_client):
@@ -673,7 +677,7 @@ class TestNamespaceListingFilters:
                  client.get("/api/v1/ontology/namespaces").json()["namespaces"]]
         assert ns in names  # 빌더가 만든 네임스페이스는 그대로 노출
 
-    def test_default_graph_still_accessible_directly(self, client):
+    def test_default_graph_still_accessible_directly(self, client, default_checkpoint):
         # 목록에서만 뺄 뿐, 직접 조회는 여전히 가능해야 함
         res = client.get("/api/v1/ontology/graphs/default")
         assert res.status_code == 200

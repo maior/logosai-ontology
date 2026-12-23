@@ -47,6 +47,11 @@ def clean_extraction(raw: Optional[Dict[str, Any]],
                          "attrs": entity.get("attrs") or {}})
 
     extracted_names = {e["name"] for e in entities}
+    strict = bool(getattr(schema, "strict_signature", False))
+    types_of: Dict[str, set] = {}
+    for e in entities:
+        types_of.setdefault(e["name"], set()).add(e["type"])
+    dropped_signature = 0
     relations: List[Dict[str, Any]] = []
     for relation in raw.get("relations") or []:
         if not isinstance(relation, dict):
@@ -58,7 +63,13 @@ def clean_extraction(raw: Optional[Dict[str, Any]],
             continue
         if subject not in extracted_names or obj not in extracted_names:
             continue  # dangling endpoint — hallucination shape
+        if strict:
+            domain, range_ = schema.predicates[predicate]
+            if domain not in types_of[subject] or range_ not in types_of[obj]:
+                dropped_signature += 1     # 타입이 술어의 정의역·치역과 다르다
+                continue
         relations.append({"subject": subject, "predicate": predicate,
                           "object": obj})
 
-    return Extraction(entities=entities, relations=relations)
+    return Extraction(entities=entities, relations=relations,
+                      dropped_signature=dropped_signature)

@@ -35,6 +35,8 @@ class Extraction:
     """Validated LLM extraction result for one chunk."""
     entities: List[Dict[str, Any]] = field(default_factory=list)
     relations: List[Dict[str, Any]] = field(default_factory=list)
+    # strict_signature 로 버린 관계 수 — 조용히 버리지 않는다
+    dropped_signature: int = 0
 
 
 @dataclass
@@ -42,6 +44,14 @@ class BuilderSchema:
     """Closed extraction vocabulary: allowed node types and predicates."""
     node_types: List[str]
     predicates: Dict[str, Tuple[str, str]]  # predicate → (domain, range)
+    # 술어 → 한 줄 정의 (선택). 이름만 주면 모델은 맞는 술어가 없을 때 가장
+    # 비슷한 이름에 억지로 끼운다(기술 논문 검수 실측: evaluatedBy 0/7).
+    # 비어 있으면 추출 프롬프트가 종전과 바이트 단위로 같다.
+    definitions: Dict[str, str] = field(default_factory=dict)
+    # True 면 주어·목적어 타입이 술어의 (domain, range) 와 다른 관계를 저장하지
+    # 않는다. 기본 False — from_graph 로 뽑은 스키마는 domain/range 가 '처음 본
+    # 엣지'의 타입일 뿐이라 강제하면 정상 관계까지 버린다.
+    strict_signature: bool = False
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "BuilderSchema":
@@ -49,8 +59,16 @@ class BuilderSchema:
             name: tuple(dom_range)
             for name, dom_range in (data.get("predicates") or {}).items()
         }
+        definitions = {str(k): str(v).strip()
+                       for k, v in (data.get("definitions") or {}).items()
+                       if str(v).strip()}
+        unknown = sorted(set(definitions) - set(predicates))
+        if unknown:
+            # 오타난 술어의 정의를 조용히 버리면 "정의를 줬는데 안 실린다"가 된다
+            raise ValueError(f"definitions for unknown predicates: {unknown}")
         return cls(node_types=list(data.get("node_types") or []),
-                   predicates=predicates)
+                   predicates=predicates, definitions=definitions,
+                   strict_signature=bool(data.get("strict_signature", False)))
 
     @classmethod
     def from_graph(cls, graph) -> Optional["BuilderSchema"]:
@@ -143,6 +161,12 @@ class BuildReport:
     # "왜 이 청크가 인용에서 밀렸나"를 나중에 설명할 수 있다.
     chunks_demoted: int = 0
     demote_reasons: Dict[str, int] = field(default_factory=dict)
+    # 추출 범위 밖(참고문헌 등)이라 모델에 보내지 않은 청크 — 저장은 된다.
+    # 0 이 아니면 "청크는 있는데 개체가 없다"의 원인이 여기 보인다.
+    # 스키마의 타입 검사(strict_signature)로 저장하지 않은 관계 수
+    relations_off_signature: int = 0
+    chunks_out_of_scope: int = 0
+    scope_reasons: Dict[str, int] = field(default_factory=dict)
     # 문서 내 이미지: 캡션 청크에 붙어 검색·인용 가능해진 수 / 텍스트 앵커가 없어
     # 검색 불가인 수. 후자를 보고하지 않으면 "그림이 왜 안 나오나"를 설명할 수
     # 없다 — 캡션 없는 이미지는 OCR·VLM(L2/L3)이 있어야 검색된다.

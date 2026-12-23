@@ -73,6 +73,9 @@ class SlowService:
     def __init__(self):
         self.spans = []           # (스레드, 시작, 끝)
 
+    def _namespace_exists(self, namespace):   # 라우터의 읽기 관문(2026-12-21)이 묻는다
+        return True
+
     def get_namespace_stats(self, namespace):
         start = time.monotonic()
         time.sleep(1.0)
@@ -139,6 +142,9 @@ async def test_existing_responses_are_preserved(app_and_service):
 class ModelAndGraphService:
     def __init__(self):
         self.spans = []
+
+    def _namespace_exists(self, namespace):   # 라우터의 읽기 관문(2026-12-21)이 묻는다
+        return True
 
     def retrieve(self, namespace, query, top_k=5, source=None):
         start = time.monotonic()
@@ -215,9 +221,47 @@ def test_only_model_free_graph_reads_use_the_graph_lane():
     """배선 — 빠른 차선에 들어가는 서비스 함수는 허용 목록뿐. 모델을 쓰는 함수가 섞이면 모델이 두 스레드에서 돈다."""
     tree = ast.parse(ROUTER.read_text(encoding="utf-8"))
     used = {n.args[0].attr for n in ast.walk(tree)
-            if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_graph_read"
+            if isinstance(n, ast.Call) and getattr(n.func, "id", "") in ("_graph_read", "_graph_read_json")
             and n.args and isinstance(n.args[0], ast.Attribute)}
     assert used == set(router_module.GRAPH_LANE_FUNCS) == {"get_graph_data", "get_graph_edges"}
+
+
+# ── 큰 응답의 JSON 변환도 루프 밖에서 (2026-12-20) ─────────────────────────────────
+
+def test_big_graph_responses_are_serialized_off_the_loop():
+    """배선 — /data·/edges 는 dict 를 돌려주지 않는다. dict 를 돌려주면 FastAPI 가 루프에서 jsonable_encoder 를 돈다:
+    스택 표본 180개 중 바쁜 62개의 51개가 그것이었고(쪽당 2.4MB, 관계 8.5MB), 그동안 서버 전체가 답하지 못했다."""
+    tree = ast.parse(ROUTER.read_text(encoding="utf-8"))
+    json_reads = {n.args[0].attr for n in ast.walk(tree)
+                  if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_graph_read_json"
+                  and n.args and isinstance(n.args[0], ast.Attribute)}
+    assert json_reads == {"get_graph_data", "get_graph_edges"}
+
+
+def test_json_bytes_matches_what_fastapi_would_have_sent():
+    """대조군 — 직접 만든 바이트가 종전 응답(jsonable_encoder)과 같은 값으로 읽힌다."""
+    import json
+    from datetime import date, datetime
+    from fastapi.encoders import jsonable_encoder
+    payload = {"nodes": [{"id": "A:가", "attrs": {"at": datetime(2026, 12, 20, 9, 30), "d": date(2026, 12, 20),
+                                                 "tags": {"x"}, "pair": (1, 2), "n": None, "f": 1.5, "ok": True}}],
+               "links": [], "total": 1}
+    got = json.loads(router_module._json_bytes(payload))
+    assert got == jsonable_encoder(payload)
+    assert "가" in router_module._json_bytes(payload).decode()          # 한글은 이스케이프하지 않는다
+
+
+async def test_the_serializer_runs_on_the_graph_thread_not_the_loop(lanes, monkeypatch):
+    app, service = lanes
+    seen = []
+    real = router_module._json_bytes
+    monkeypatch.setattr(router_module, "_json_bytes", lambda o: seen.append(threading.current_thread().name) or real(o))
+    async with await _client(app) as c:
+        r = await c.get("/api/v1/ontology/graphs/ns/data")
+        e = await c.get("/api/v1/ontology/graphs/ns/edges")
+    assert r.status_code == 200 and e.status_code == 200
+    assert r.headers["content-type"].startswith("application/json") and isinstance(r.json(), dict)
+    assert seen and all(n.startswith("ontology-graph-read") for n in seen), seen
 
 
 async def test_edges_do_not_wait_behind_a_model_read(lanes):

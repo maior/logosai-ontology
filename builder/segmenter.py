@@ -130,12 +130,15 @@ def _window_chunks(text: str, chunk_size: int, overlap: int) -> List[Span]:
     return spans
 
 
-def _heading_chunks(text: str) -> List[LabeledSpan]:
+def _heading_chunks(text: str, drop_noise: bool = True) -> List[LabeledSpan]:
     """헤딩 위치에서 분할 — 각 조각 = 헤딩 + 본문, 인용 라벨 동봉.
 
     줄머리 헤딩만 인정(_heading_label 이 본문 속 조문 참조를 배제)하고, 목차·
     러닝헤더 조각은 버린다(_is_noise_chunk). 텍스트를 변형하지 않고 조각만
-    버리므로 원본 오프셋 불변식은 그대로다."""
+    버리므로 원본 오프셋 불변식은 그대로다.
+
+    drop_noise=False 면 아무 조각도 버리지 않는다 — 앱이 쓴 문서 본문 저장용(ingest_text).
+    그런 글에는 목차·쪽번호가 없고, 버린 조각은 본문에서 사라진 절이 된다."""
     # 줄 오프셋을 추적하며 헤딩 줄을 찾는다 (라벨과 시작 위치를 함께)
     heads: List[Tuple[int, str]] = []   # (줄 시작 오프셋, 라벨)
     pos = 0
@@ -147,24 +150,26 @@ def _heading_chunks(text: str) -> List[LabeledSpan]:
 
     if not heads:
         piece, s, e = _strip_span(text, 0, len(text))
-        return [(piece, s, e, "")] if piece and not _is_noise_chunk(piece) else []
+        return [(piece, s, e, "")] if piece and not (drop_noise and _is_noise_chunk(piece)) else []
 
     out: List[LabeledSpan] = []
     # 첫 헤딩 이전 도입부 (목차/가이드면 버려진다)
     pre, ps, pe = _strip_span(text, 0, heads[0][0])
-    if pre and not _is_noise_chunk(pre):
+    if pre and not (drop_noise and _is_noise_chunk(pre)):
         out.append((pre, ps, pe, ""))
     for i, (start, label) in enumerate(heads):
         end = heads[i + 1][0] if i + 1 < len(heads) else len(text)
         piece, s, e = _strip_span(text, start, end)
-        if piece and not _is_noise_chunk(piece):
+        if piece and not (drop_noise and _is_noise_chunk(piece)):
             out.append((piece, s, e, label))
     return out
 
 
 def segment(text: str, mode: str = "auto", chunk_size: int = 800,
-            overlap: int = 120, source: str = "") -> List[Chunk]:
-    """Split text into Chunks with provenance (source + index + char span)."""
+            overlap: int = 120, source: str = "", drop_noise: bool = True) -> List[Chunk]:
+    """Split text into Chunks with provenance (source + index + char span).
+
+    drop_noise=False: 헤딩 분할이 '잡음' 조각(목차·쪽번호)을 버리지 않는다 — 본문을 그대로 되읽어야 하는 저장용."""
     if not text or not text.strip():
         return []
 
@@ -182,7 +187,7 @@ def segment(text: str, mode: str = "auto", chunk_size: int = 800,
             mode = "window"
 
     if mode == "heading":
-        labeled = _heading_chunks(body_text)
+        labeled = _heading_chunks(body_text, drop_noise=drop_noise)
         # 큰 조는 추출 입력이 넘치지 않게 윈도우로 쪼갠다(라벨은 하위 조각에 상속)
         bounded: List[LabeledSpan] = []
         for piece, start, end, label in labeled:

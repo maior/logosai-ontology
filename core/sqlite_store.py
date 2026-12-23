@@ -24,7 +24,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Callable, Dict, List
 
-from .graph_store import GraphStore
+from .graph_store import GraphStore, _link
 
 _DEFAULT_DATA_DIR = Path(__file__).parent.parent / "data"
 DEFAULT_FILENAME = "ontology.sqlite3"
@@ -106,6 +106,11 @@ def _dumps(obj) -> str:
 
 def _hash(*parts) -> str:
     return hashlib.sha1("\x1f".join(str(p) for p in parts).encode("utf-8")).hexdigest()
+
+
+def _chunk_id_of(props) -> str:
+    """관계 properties(JSON 문자열)에서 근거 문단 id. 없거나 못 읽으면 빈 값."""
+    return str(_loads(props).get("chunk_id") or "")
 
 
 def _loads(s) -> Dict[str, Any]:
@@ -379,26 +384,29 @@ class SqliteGraphStore(GraphStore):
         return {"namespace": namespace, "predicate": predicate,
                 "total": len(edges), "edges": edges}
 
-    def list_neighbors(self, namespace, node_id, limit=60) -> Dict[str, Any]:
+    def list_neighbors(self, namespace, node_id, limit=60,
+                       evidence=False) -> Dict[str, Any]:
         c = self._conn()
         try:
             if c.execute("SELECT 1 FROM node WHERE namespace=? AND node_id=?",
                          (namespace, node_id)).fetchone() is None:
                 return {"error": "node_not_found", "detail": node_id}
             # out 먼저, 그다음 in — 메모리의 삽입 순서·중복 제거를 재현(rowid=삽입 순)
-            out_rows = c.execute("SELECT target_id, predicate FROM edge WHERE namespace=? "
+            out_rows = c.execute("SELECT target_id, predicate, properties FROM edge WHERE namespace=? "
                                  "AND source_id=? ORDER BY rowid", (namespace, node_id)).fetchall()
-            in_rows = c.execute("SELECT source_id, predicate FROM edge WHERE namespace=? "
+            in_rows = c.execute("SELECT source_id, predicate, properties FROM edge WHERE namespace=? "
                                 "AND target_id=? ORDER BY rowid", (namespace, node_id)).fetchall()
             neighbor_ids: List[str] = []
             seen = set()
             raw_links: List[Dict[str, Any]] = []
-            for t, pred in out_rows:
-                raw_links.append({"source": node_id, "target": t, "predicate": pred or ""})
+            for t, pred, props in out_rows:
+                raw_links.append(_link(node_id, t, pred or "",
+                                       _chunk_id_of(props) if evidence else None))
                 if t != node_id and t not in seen:
                     seen.add(t); neighbor_ids.append(t)
-            for src, pred in in_rows:
-                raw_links.append({"source": src, "target": node_id, "predicate": pred or ""})
+            for src, pred, props in in_rows:
+                raw_links.append(_link(src, node_id, pred or "",
+                                       _chunk_id_of(props) if evidence else None))
                 if src != node_id and src not in seen:
                     seen.add(src); neighbor_ids.append(src)
             total = len(neighbor_ids)
@@ -582,6 +590,26 @@ class SqliteGraphStore(GraphStore):
                       " VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",
                       (namespace, source, predicate, target,
                        float(attrs.get("weight", 1.0) or 1.0), _dumps(props)))
+        self._write(fn)
+
+    def set_edge_attrs(self, namespace, source, predicate, target, attrs):
+        """있는 관계의 properties 에 attrs 를 합친다. 없는 관계는 만들지 않는다."""
+        props = {k: v for k, v in (attrs or {}).items() if k not in _EDGE_COLS}
+        if not props:
+            return
+        key = (namespace, source, predicate, target)
+
+        def fn(c):
+            row = c.execute("SELECT properties FROM edge WHERE namespace=? AND source_id=? "
+                            "AND predicate=? AND target_id=?", key).fetchone()
+            if row is None:
+                return
+            merged = _loads(row[0])
+            merged.update(props)
+            # content_hash 는 비운다 — 다음 동기화가 그래프와 다시 맞춰 보게
+            c.execute("UPDATE edge SET properties=?, content_hash=NULL WHERE namespace=? "
+                      "AND source_id=? AND predicate=? AND target_id=?",
+                      (_dumps(merged), *key))
         self._write(fn)
 
     def delete_edge(self, namespace, source, predicate, target):
