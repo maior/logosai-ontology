@@ -64,6 +64,10 @@ class NpyBackend(SemanticIndex):
     # ─── 영속화 ──────────────────────────────────────────────────────
 
     def save_to_disk(self) -> bool:
+        with self._lock:                       # 벡터와 id 가 같은 순간의 것이어야 한다
+            return self._save()
+
+    def _save(self) -> bool:
         """벡터(.npy) + 메타(.json)를 원자적으로 내린다 (KG 와 같은 규약).
 
         둘을 따로 쓰는 것은 numpy 배열을 JSON 에 넣으면 크기가 3배가 되고

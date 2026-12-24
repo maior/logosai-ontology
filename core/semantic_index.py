@@ -19,7 +19,7 @@ import os
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 from loguru import logger
@@ -356,6 +356,9 @@ class SemanticIndex(VectorBackend):
         self._vectors: Optional[np.ndarray] = None  # (n, dim), L2-normalized
         self._texts: Dict[str, str] = {}
         self._types: Dict[str, str] = {}
+        # 색인은 모델 스레드가 채우고 노드 삭제는 루프가 내린다 — 행 번호가 어긋나지 않게 한 번에 하나.
+        # 임베딩은 잠금 밖에서 한다(수 초가 걸린다). (2026-12-24)
+        self._lock = threading.RLock()
 
     def __len__(self) -> int:
         return len(self._ids)
@@ -377,21 +380,31 @@ class SemanticIndex(VectorBackend):
         if self._texts.get(node_id) == text:
             return False
 
-        vector = _normalize(np.atleast_2d(self.embed_fn([text])).astype(np.float32))
-
-        if node_id in self._row_of:
-            self._vectors[self._row_of[node_id]] = vector[0]
-        else:
-            self._row_of[node_id] = len(self._ids)
-            self._ids.append(node_id)
-            self._vectors = vector if self._vectors is None \
-                else np.vstack([self._vectors, vector])
-
-        self._texts[node_id] = text
-        self._types[node_id] = node_type
+        self._put([(node_id, text, node_type)], self.embed_fn([text]))
         return True
 
+    def _put(self, items: List[Tuple[str, str, str]], vectors) -> None:
+        """(id, text, type) 들의 벡터를 넣는다. 새 행은 한 번에 붙인다 — 하나씩 붙이면 매번 배열 전체를 복사한다."""
+        vectors = _normalize(np.atleast_2d(vectors).astype(np.float32))
+        with self._lock:
+            fresh = []
+            for (node_id, text, node_type), vector in zip(items, vectors):
+                if node_id in self._row_of:
+                    self._vectors[self._row_of[node_id]] = vector
+                else:
+                    self._row_of[node_id] = len(self._ids)
+                    self._ids.append(node_id)
+                    fresh.append(vector)
+                self._texts[node_id] = text
+                self._types[node_id] = node_type
+            if fresh:
+                self._vectors = np.vstack(fresh if self._vectors is None else [self._vectors, *fresh])
+
     def remove(self, node_id: str) -> bool:
+        with self._lock:
+            return self._remove(node_id)
+
+    def _remove(self, node_id: str) -> bool:
         if node_id not in self._row_of:
             return False
         row = self._row_of.pop(node_id)
@@ -444,39 +457,42 @@ class SemanticIndex(VectorBackend):
         if self.embed_fn is None:
             return 0
 
-        pending_ids: List[str] = []
-        pending_texts: List[str] = []
-        pending_types: List[str] = []
-        for node_id, attrs in graph.nodes(data=True):
+        items = self.pending(graph, node_types=node_types)
+        if not items:
+            return 0
+        self._put(items, self.embed_fn([text for _, text, _ in items]))
+        logger.info(f"🔎 Semantic index built: +{len(items)} nodes (total {len(self)})")
+        return len(items)
+
+    def pending(self, graph, node_types=DEFAULT_NODE_TYPES) -> List[Tuple[str, str, str]]:
+        """아직 색인되지 않았거나 글이 바뀐 노드 [(id, text, type)] — 임베더를 만지지 않는다."""
+        out = []
+        for node_id, attrs in list(graph.nodes(data=True)):     # 사본 — 도는 동안 루프가 노드를 더할 수 있다
             node_type = attrs.get("type", "")
             if node_types is not None and node_type not in node_types:
                 continue
             text = compose_node_text(node_id, attrs)
-            if self._texts.get(node_id) == text:
-                continue
-            pending_ids.append(node_id)
-            pending_texts.append(text)
-            pending_types.append(node_type)
+            if self._texts.get(node_id) != text:
+                out.append((node_id, text, node_type))
+        return out
 
-        if not pending_ids:
+    def index_some(self, graph, node_ids: List[str]) -> int:
+        """이 노드들만 지금 글로 색인한다. 그 사이 지워진 노드는 넣지 않는다 — 넣으면 유령이 검색된다."""
+        items = []
+        for node_id in node_ids:
+            if node_id in graph:
+                attrs = graph.nodes[node_id]
+                text = compose_node_text(node_id, attrs)
+                if self._texts.get(node_id) != text:
+                    items.append((node_id, text, attrs.get("type", "")))
+        if not items or self.embed_fn is None:
             return 0
-
-        vectors = _normalize(np.atleast_2d(
-            self.embed_fn(pending_texts)).astype(np.float32))
-        for node_id, text, node_type, vector in zip(
-                pending_ids, pending_texts, pending_types, vectors):
-            if node_id in self._row_of:
-                self._vectors[self._row_of[node_id]] = vector
-            else:
-                self._row_of[node_id] = len(self._ids)
-                self._ids.append(node_id)
-                self._vectors = np.atleast_2d(vector) if self._vectors is None \
-                    else np.vstack([self._vectors, vector])
-            self._texts[node_id] = text
-            self._types[node_id] = node_type
-
-        logger.info(f"🔎 Semantic index built: +{len(pending_ids)} nodes (total {len(self)})")
-        return len(pending_ids)
+        vectors = np.atleast_2d(self.embed_fn([text for _, text, _ in items]))
+        with self._lock:
+            keep = [i for i, (node_id, _, _) in enumerate(items) if node_id in graph]
+            if keep:
+                self._put([items[i] for i in keep], vectors[keep])
+        return len(keep)
 
     def search(self, query: str, top_k: int = 5,
                node_types: Optional[List[str]] = None,
@@ -489,12 +505,15 @@ class SemanticIndex(VectorBackend):
 
         query_vector = _normalize(
             np.atleast_2d(self.embed_fn([query])).astype(np.float32))[0]
-        scores = self._vectors @ query_vector
+        with self._lock:                       # 점수의 행 번호와 id 목록은 같은 순간의 것이어야 한다
+            if not self._ids:
+                return []
+            scores, ids = self._vectors @ query_vector, list(self._ids)
 
         order = np.argsort(-scores)
         results: List[Dict[str, Any]] = []
         for row in order:
-            node_id = self._ids[row]
+            node_id = ids[row]
             if node_types and self._types.get(node_id) not in node_types:
                 continue
             score = float(scores[row])

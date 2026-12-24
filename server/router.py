@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, Response, UploadFile
+from loguru import logger
 from pydantic import BaseModel, Field
 
 from .service import (COVERAGE_MIN_LEN, PROTECTED_NAMESPACES,
@@ -66,6 +67,23 @@ async def _read(fn, *args, **kwargs):
     """동기 읽기 함수를 작업 스레드에서 실행한다 (예외는 그대로 전파)."""
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(_READ_EXECUTOR, functools.partial(fn, *args, **kwargs))
+
+
+def run_in_slices(step) -> None:
+    """step() 이 False 를 줄 때까지 모델 스레드에서 한 번씩 부른다. 매번 줄의 맨 뒤로 가므로 기다리던 검색이 먼저다.
+    밀린 노드 색인용 (engines/knowledge_graph_clean._semantic_slice)."""
+    def work():
+        try:
+            more = step()
+        except Exception as e:                    # 다음 검색이 다시 시작한다
+            logger.warning(f"index slice failed: {e}")
+            return
+        if more:
+            try:
+                _READ_EXECUTOR.submit(work)
+            except RuntimeError:                  # 서버가 내려가는 중 — 남은 것은 다음에 이어서 한다
+                pass
+    _READ_EXECUTOR.submit(work)
 
 
 # ── 본문 색인 (2026-12-24) ───────────────────────────────────────────────
@@ -522,6 +540,12 @@ async def download_dataset(
                  f'attachment; filename="dataset_{namespace}.jsonl"'})
 
 
+def _search_nodes(service, namespace: str, request: "SearchRequest") -> Dict[str, Any]:
+    found = service.semantic_search(namespace, request.query, top_k=request.top_k, node_types=request.node_types)
+    return {"namespace": namespace, "query": request.query, "results": found,
+            "index_pending": service.semantic_pending(namespace)}
+
+
 @router.post("/graphs/{namespace}/search")
 async def search_graph(
     namespace: str,
@@ -530,10 +554,7 @@ async def search_graph(
 ):
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="query must not be blank")
-    results = (await _read(service.semantic_search, 
-        namespace, request.query, top_k=request.top_k,
-        node_types=request.node_types))
-    return {"namespace": namespace, "query": request.query, "results": results}
+    return await _read(_search_nodes, service, namespace, request)
 
 
 # ─── Chunks (원문 · 근거) ────────────────────────────────────────────
@@ -1922,11 +1943,12 @@ async def reindex_namespace(
 ):
     """검색 인덱스 재구축 — ES 노드 인덱스 + 청크 벡터 인덱스(업로드 자동
     인덱싱과 동일 경로). 과거 네임스페이스·편집 후 drift 복구용. best-effort."""
-    if service.index_status(namespace) is None:
+    # 임베딩이 루프를 잡지 않게 모델 스레드에서 (2026-12-24). 노드가 많이 밀렸으면 나눠서 뒤에 한다 — node_vectors.pending
+    if (await _read(service.index_status, namespace)) is None:
         raise HTTPException(status_code=404,
                             detail=f"namespace '{namespace}' not found")
     return {"namespace": namespace, "reindexed": True,
-            **service.index_namespace(namespace)}
+            **(await _read(service.index_namespace, namespace))}
 
 
 @router.get("/graphs/{namespace}/query")

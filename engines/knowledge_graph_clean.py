@@ -73,6 +73,10 @@ class KnowledgeGraphEngine(KnowledgeGraph):
         # Semantic (embedding) index — created lazily on first search,
         # or explicitly via init_semantic_index() (tests inject embed_fn)
         self._semantic_index: Optional[SemanticIndex] = None
+        # 아직 색인하지 못한 노드 [(id, 글 길이)] — 뒤에서부터 꺼낸다. 아래 _semantic_slice 참고
+        self._semantic_backlog: List[tuple] = []
+        self._semantic_running = False
+        self._semantic_saved_at = 0.0
         
         logger.info(f"🧠 Integrated ontology knowledge graph engine initialized (fast mode: {'ON' if fast_mode else 'OFF'})")
 
@@ -782,12 +786,13 @@ class KnowledgeGraphEngine(KnowledgeGraph):
         namespaces hold arbitrary document schemas, so index every type."""
         return DEFAULT_NODE_TYPES if self.namespace == "default" else None
 
-    def init_semantic_index(self, embed_fn=None, node_types=...) -> VectorBackend:
+    def init_semantic_index(self, embed_fn=None, node_types=..., defer: bool = False) -> VectorBackend:
         """Create (or replace) the semantic index and build it from the
         current graph. The backend tier is auto-selected by node count
         (see vector_backend.select_backend) — callers configure nothing.
         Tests inject a deterministic embed_fn; production omits it to use
-        the real sentence-transformers model."""
+        the real sentence-transformers model.
+        defer=True 면 많이 밀린 색인을 나눠서 뒤에 한다(_fill_semantic_index)."""
         if node_types is ...:
             node_types = self._semantic_node_types()
         # namespace 를 넘겨야 tier 1(npy) 캐시가 네임스페이스별로 갈린다 —
@@ -795,8 +800,74 @@ class KnowledgeGraphEngine(KnowledgeGraph):
         self._semantic_index = select_backend(
             self.graph.number_of_nodes(), embed_fn=embed_fn,
             namespace=self.namespace)
-        self._semantic_index.build_from_graph(self.graph, node_types=node_types)
+        self._fill_semantic_index(node_types, defer)
         return self._semantic_index
+
+    # ── 밀린 색인을 나눠서 (2026-12-24) ─────────────────────────────────
+    # 첫 검색이 밀린 노드를 한 번에 임베딩했다 — logosworks 5,737개, 40분 넘게 다른 검색까지 모두 기다렸고 끝에서만
+    # 저장해 재기동에 전부 버려졌다. 많으면 있는 색인으로 먼저 답하고, 묶음 하나씩 서버의 모델 스레드에 맡긴다
+    # (묶음 사이에 기다리던 검색이 끼어든다). 서버 밖에는 실행기가 없으므로 종전처럼 그 자리에서 끝낸다.
+    # 계약: tests/test_index_slices.py
+
+    def _fill_semantic_index(self, node_types, defer: bool) -> int:
+        """색인을 채운다. 돌려주는 값은 지금 임베딩한 수 — 뒤로 미룬 수는 semantic_pending()."""
+        index = self._semantic_index
+        self._semantic_backlog = []
+        if defer and _backlog_runner is not None and hasattr(index, "index_some"):
+            items = index.pending(self.graph, node_types=node_types)
+            if len(items) > INLINE_NODES and index.embed_fn is not None:
+                index.prune_to_graph(self.graph, node_types=node_types)
+                # 짧은 글부터 — 길이가 비슷한 것끼리 묶여 낭비가 적고, 검색되는 노드가 빨리 는다
+                self._semantic_backlog = sorted(((nid, len(text)) for nid, text, _ in items),
+                                                key=lambda x: -x[1])
+                self._semantic_saved_at = time.monotonic()
+                logger.info(f"🔎 Semantic index: {len(items)} nodes pending — 나눠서 색인한다 ({self.namespace})")
+                self._start_semantic_backlog()
+                return 0
+        return index.build_from_graph(self.graph, node_types=node_types)
+
+    def semantic_pending(self) -> int:
+        """의미 검색에 아직 잡히지 않는 노드 수."""
+        return len(self._semantic_backlog)
+
+    def _start_semantic_backlog(self) -> None:
+        if self._semantic_backlog and not self._semantic_running and _backlog_runner is not None:
+            self._semantic_running = True
+            _backlog_runner(self._semantic_slice)
+
+    def _semantic_slice(self) -> bool:
+        """한 묶음을 색인한다. 더 남았으면 True. 실패하면 묶음을 되돌려 놓고 올린다 — 다음 검색이 다시 시작한다."""
+        self._semantic_running = False
+        index, backlog = self._semantic_index, self._semantic_backlog
+        if index is None or _kg_instances.get(self.namespace) is not self:
+            self._semantic_backlog = []                # 비워졌거나 지워진 네임스페이스 — 되살리지 않는다
+            return False
+        batch: List[tuple] = []
+        while backlog and len(batch) < SLICE_NODES:
+            longest = max(backlog[-1][1], batch[-1][1] if batch else 0)
+            if batch and longest * (len(batch) + 1) > SLICE_CHARS:
+                break
+            batch.append(backlog.pop())
+        try:
+            index.index_some(self.graph, [nid for nid, _ in batch])
+        except Exception:
+            backlog[:0] = batch                        # 맨 뒤 차례로 — 같은 묶음이 나머지를 막지 않는다
+            raise
+        now = time.monotonic()
+        if hasattr(index, "save_to_disk") and (not backlog or now - self._semantic_saved_at >= SLICE_SAVE_S):
+            index.save_to_disk()
+            self._semantic_saved_at = time.monotonic()
+        if not backlog:
+            logger.info(f"🔎 Semantic index caught up (total {len(index)}, {self.namespace})")
+        self._semantic_running = bool(backlog)
+        return bool(backlog)
+
+    def finish_semantic_index(self) -> None:
+        """색인을 끝까지 맞춘다 — 품질 평가용. 덜 된 색인으로 잰 점수를 이력에 남기지 않는다."""
+        if self._semantic_index is None:
+            self.init_semantic_index()
+        while self._semantic_backlog:
+            self._semantic_slice()
 
     def refresh_semantic_index(self) -> int:
         """Re-index nodes whose text changed and index new nodes.
@@ -806,7 +877,7 @@ class KnowledgeGraphEngine(KnowledgeGraph):
         return self._semantic_index.build_from_graph(
             self.graph, node_types=self._semantic_node_types())
 
-    def rebuild_semantic_index(self, embed_fn=None, node_types=...) -> dict:
+    def rebuild_semantic_index(self, embed_fn=None, node_types=..., defer: bool = False) -> dict:
         """색인을 그래프와 강제로 맞춘다 — 관리자의 명시적 재색인용.
 
         refresh_semantic_index 와 다른 점: 색인이 아직 없으면 **만든다**.
@@ -824,15 +895,14 @@ class KnowledgeGraphEngine(KnowledgeGraph):
         if node_types is ...:
             node_types = self._semantic_node_types()
         if self._semantic_index is None:
-            self.init_semantic_index(embed_fn=embed_fn, node_types=node_types)
+            self.init_semantic_index(embed_fn=embed_fn, node_types=node_types, defer=defer)
             return {"embedded": len(self._semantic_index), "pruned": 0,
-                    "total": len(self._semantic_index)}
+                    "total": len(self._semantic_index), "pending": self.semantic_pending()}
         pruned = self._semantic_index.prune_to_graph(
             self.graph, node_types=node_types)
-        embedded = self._semantic_index.build_from_graph(
-            self.graph, node_types=node_types)
+        embedded = self._fill_semantic_index(node_types, defer)
         return {"embedded": embedded, "pruned": pruned,
-                "total": len(self._semantic_index)}
+                "total": len(self._semantic_index), "pending": self.semantic_pending()}
 
     def semantic_search(self, query: str, top_k: int = 5,
                         node_types: Optional[List[str]] = None) -> List[Dict[str, Any]]:
@@ -840,7 +910,8 @@ class KnowledgeGraphEngine(KnowledgeGraph):
         Finds nodes even when the query shares no literal tokens with them.
         Returns [] (never raises) when no embedder is available."""
         if self._semantic_index is None:
-            self.init_semantic_index()
+            self.init_semantic_index(defer=True)
+        self._start_semantic_backlog()                 # 실패로 멈춘 것이 있으면 다시
         return self._semantic_index.search(query, top_k=top_k, node_types=node_types)
 
     def find_agents_semantic(self, query: str, top_k: int = 5,
@@ -897,6 +968,7 @@ class KnowledgeGraphEngine(KnowledgeGraph):
         self.graph_engine.graph = nx.MultiDiGraph()
         self.visualization_engine.graph = self.graph_engine.graph
         self._semantic_index = None
+        self._semantic_backlog = []
         self._update_metadata()
         logger.info(f"🧹 KG cleared (namespace={self.namespace})")
 
@@ -1071,6 +1143,20 @@ def _adopt_into_sqlite(engine: "KnowledgeGraphEngine", namespace: str) -> None:
                     f"({counts['nodes']} nodes, {counts['edges']} edges)")
     except Exception as e:
         logger.error(f"❌ SQLite 흡수 실패({namespace}) — JSON 만 내구 사본: {e}")
+
+
+# 밀린 색인을 나누는 크기 — 이하면 그 자리에서 끝낸다 / 한 묶음의 노드 수 / 한 묶음의 글자 수(가장 긴 글 × 개수) / 중간 저장 간격
+INLINE_NODES = 256
+SLICE_NODES = 32
+SLICE_CHARS = 8000
+SLICE_SAVE_S = 60.0
+_backlog_runner = None
+
+
+def set_backlog_runner(runner) -> None:
+    """서버가 자기 모델 스레드를 건넨다. runner(step) 은 step() 이 False 를 줄 때까지 거듭 부른다."""
+    global _backlog_runner
+    _backlog_runner = runner
 
 
 def get_knowledge_graph_engine(namespace: str = "default") -> KnowledgeGraphEngine:

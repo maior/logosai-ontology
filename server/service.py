@@ -1095,6 +1095,7 @@ class OntologyBuilderService:
 
         # 라이브와 같은 설정 — 측정이 라이브를 설명해야 한다.
         live_cfg = get_retrieval_config(namespace).effective()
+        get_knowledge_graph_engine(namespace).finish_semantic_index()
         expand_fn = None
         if target in ("chunk", "evidence"):
             # 싱글턴 헬퍼를 쓴다 — ChunkIndex(store, ...) 는 첫 인자가 ChunkStore 라
@@ -1236,6 +1237,7 @@ class OntologyBuilderService:
             return {"error": "invalid", "detail": str(e)}
 
         engine = get_knowledge_graph_engine(namespace)
+        engine.finish_semantic_index()
         store = get_chunk_store(namespace)
         index = get_chunk_index(namespace)
         retriever = GraphConditionedRetriever(namespace=namespace)
@@ -1695,6 +1697,12 @@ class OntologyBuilderService:
         from ..engines.knowledge_graph_clean import get_knowledge_graph_engine
         engine = get_knowledge_graph_engine(namespace)
         return engine.semantic_search(query, top_k=top_k, node_types=node_types)
+
+    def semantic_pending(self, namespace: str) -> int:
+        """의미 검색에 아직 잡히지 않는 노드 수 (색인을 나눠서 하는 중)."""
+        from ..engines.knowledge_graph_clean import _kg_instances
+        engine = _kg_instances.get(namespace)
+        return engine.semantic_pending() if engine is not None else 0
 
     # ─── Chunks (원문 · 근거) ────────────────────────────────────────
 
@@ -3565,6 +3573,8 @@ class OntologyBuilderService:
             # 히트별 score(RRF)·best_evidence(코사인)는 보정되지 않은 값이라
             # "신뢰도"로 포장하지 않는다 — 지어내지 않는 것이 계약이다.
             "quality": _latest_quality(namespace),
+            # 아직 색인 중인 노드 수 — 0 이 아니면 온톨로지 확장이 덜 된 색인으로 한 것이다
+            "index_pending": self.semantic_pending(namespace),
         }
 
     # ─── Admin (관리 콘솔 — 통계 · 묘비 · 삭제) ──────────────────────
@@ -3714,7 +3724,7 @@ class OntologyBuilderService:
             # semantic 채널의 색인. 이게 빠져 있어서 노드 편집·병합 후
             # /reindex 를 돌려도 semantic 이 그래프와 어긋난 채 남았다 —
             # 서버 재시작만이 유일한 복구 경로였다.
-            out["node_vectors"] = engine.rebuild_semantic_index()
+            out["node_vectors"] = engine.rebuild_semantic_index(defer=True)
         except Exception as e:
             logger.warning(f"⚠️ 노드 벡터 재색인 실패(무시): {namespace} — {e}")
         try:

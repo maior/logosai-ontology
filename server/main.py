@@ -16,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from ..core import health_signals
 from . import slowlog
 from .pulse_events import on_component_change
-from .router import router
+from .router import router, run_in_slices
 
 # 데이터 위치 (2026-12-21) — 안 주면 패키지 안 data/ 그대로다. pip 로 설치한 서버는 그 자리가
 # site-packages 라 재설치하면 그래프가 사라진다. 그래프를 올리기 전에 한 번만 정한다.
@@ -44,6 +44,12 @@ app.add_middleware(
 
 # 느린 요청·루프 멈춤 기록 (2026-12-20) — 쓰기가 루프를 붙잡는 구간을 로그로 볼 수 있게
 app.add_middleware(slowlog.SlowRequestMiddleware)
+
+
+@app.on_event("startup")
+async def _slice_index_backlogs():
+    from ..engines.knowledge_graph_clean import set_backlog_runner
+    set_backlog_runner(run_in_slices)             # 밀린 노드 색인을 검색 사이사이에 나눠 한다
 
 
 @app.on_event("startup")
