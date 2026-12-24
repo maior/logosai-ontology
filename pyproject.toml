@@ -74,6 +74,9 @@ all = [
     "logosai>=0.17.1",
 ]
 
+[project.scripts]
+logosai-ontology = "ontology.server.cli:main"
+
 [project.urls]
 Homepage = "https://github.com/maior/logosai-ontology"
 Issues = "https://github.com/maior/logosai-ontology/issues"
@@ -113,7 +116,7 @@ packages = [
 # 참조: core/llm_config_loader.py:34. 이 yaml 에는 api_key_env(환경변수 '이름')
 # 만 있고 키 값은 없다 — 배포해도 안전. 계약: tests/test_packaging.py
 [tool.setuptools.package-data]
-ontology = ["config/*.yaml"]
+ontology = ["config/*.yaml", "llms.txt"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

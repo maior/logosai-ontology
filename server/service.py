@@ -2616,6 +2616,110 @@ class OntologyBuilderService:
         return {"namespace": namespace, "rejected": rejected,
                 "rejected_total": len(rejected), "skipped": skipped}
 
+    # ─── 제안 (2026-12-24) — 인공지능은 제안하고, 그래프에 넣는 것은 사람이 정한다 ───
+    # 추출 노드와 다른 점: 승인 전에는 그래프에 없다. 규칙은 core/proposals.py 에 있다.
+
+    def propose(self, namespace: str, nodes: Optional[List[Dict[str, Any]]] = None,
+                relations: Optional[List[Dict[str, Any]]] = None, actor: str = "") -> Dict[str, Any]:
+        """노드·관계를 제안한다. 그래프를 바꾸지 않는다. LLM 을 부르지 않는다."""
+        from ..core import proposals
+        from ..core.chunk_store import get_chunk_store
+        from ..core.review_store import get_review_store
+        from ..engines.knowledge_graph_clean import get_knowledge_graph_engine
+
+        if not self._namespace_exists(namespace):
+            return {"error": "namespace_not_found"}
+        if not nodes and not relations:
+            return {"error": "invalid", "detail": "nodes or relations required"}
+        return {"namespace": namespace, **proposals.submit(
+            get_knowledge_graph_engine(namespace).graph, get_chunk_store(namespace),
+            get_review_store(namespace), nodes or [], relations or [], actor)}
+
+    def list_proposals(self, namespace: str) -> Dict[str, Any]:
+        """판정을 기다리는 제안 — 근거 문장과 함께."""
+        from ..core.review_store import get_review_store
+        if not self._namespace_exists(namespace):
+            return {"error": "namespace_not_found"}
+        items = get_review_store(namespace).pending_proposals()
+        return {"namespace": namespace, "items": items, "total": len(items)}
+
+    def decide_proposals(self, namespace: str, ids: List[str], decision: str,
+                         actor: str = "", reason: str = "") -> Dict[str, Any]:
+        """사람의 판정. 승인된 노드는 근거 문단과 이어지고 '확인됨'이 된다. 거절은 기억된다."""
+        from ..core import proposals
+        from ..core.chunk_store import get_chunk_store
+        from ..core.review_store import get_review_store
+        from ..engines.knowledge_graph_clean import get_knowledge_graph_engine
+
+        if not self._namespace_exists(namespace):
+            return {"error": "namespace_not_found"}
+        actor, reason = (actor or "").strip(), (reason or "").strip()
+        if decision not in ("approve", "reject"):
+            return {"error": "invalid", "detail": "decision must be 'approve' or 'reject'"}
+        if not actor:
+            return {"error": "invalid", "detail": "actor (the person deciding) is required"}
+        if decision == "reject" and not reason:
+            return {"error": "invalid", "detail": "reason is required to reject"}
+
+        engine = get_knowledge_graph_engine(namespace)
+        chunks, reviews = get_chunk_store(namespace), get_review_store(namespace)
+        waiting = {p["id"]: p for p in reviews.pending_proposals()}
+        done, skipped, added = [], [], []
+        # 노드 먼저 — 함께 고른 관계가 방금 승인된 노드에 이어질 수 있게
+        for pid in sorted(dict.fromkeys(ids), key=lambda i: waiting.get(i, {}).get("kind") == "relation"):
+            item = waiting.get(pid)
+            if item is None:
+                skipped.append({"id": pid, "reason": "not_waiting"})
+                continue
+            if decision == "reject":
+                proposals.remember_rejection(engine.graph, reviews, item, actor, reason)
+            else:
+                why = proposals.cannot_approve(engine.graph, chunks, item)
+                if why:
+                    skipped.append({"id": pid, "reason": why})
+                    continue
+                if item["kind"] == "node":
+                    self._approve_node(namespace, item, actor, chunks, reviews, engine)
+                    added.append(item["node_id"])
+                else:
+                    self._approve_relation(namespace, item, actor, chunks, reviews, engine)
+            reviews.record(f"proposal_{decision}", pid, before=item, actor=actor, reason=reason)
+            done.append(pid)
+        return {"namespace": namespace, "decision": decision, "done": done, "skipped": skipped, "nodes": added}
+
+    def _approve_node(self, namespace, item, actor, chunks, reviews, engine) -> None:
+        node_id = item["node_id"]
+        if node_id not in engine.graph:
+            self.create_node(namespace, item["type"], item["name"], definition=item.get("definition", ""),
+                             attrs={"source": item["source"]}, actor=actor)
+        if chunks.link_node(item["chunk_id"], node_id):
+            chunks.save_to_disk()
+        reviews.confirm(node_id, actor=actor, before=dict(engine.graph.nodes[node_id]))
+
+    def _approve_relation(self, namespace, item, actor, chunks, reviews, engine) -> None:
+        a, p, b = item["subject"], item["predicate"], item["object"]
+        at = {"source": item["source"], "chunk_id": item["chunk_id"]}
+        engine.graph.add_edge(a, b, predicate=p, **at)
+        self._pg_apply(namespace, lambda s: s.add_edge(namespace, a, p, b, at))
+        reviews.record(action="relation_approve", node_id=a,
+                       after={"predicate": p, "target": b, "chunk_id": item["chunk_id"],
+                              "evidence_quote": item["quote"][:200]},
+                       actor=actor, source=item["source"])
+        engine.save_to_disk()
+
+    def index_nodes(self, namespace: str, node_ids: List[str]) -> int:
+        """이 노드들을 의미 검색에 올린다. 색인이 아직 없으면 첫 검색이 만든다."""
+        from ..engines.knowledge_graph_clean import _kg_instances
+        engine = _kg_instances.get(namespace)
+        index = getattr(engine, "_semantic_index", None)
+        if index is None or not node_ids:
+            return 0
+        try:
+            return index.index_some(engine.graph, node_ids)
+        except Exception as e:  # 색인은 파생 데이터 — 승인을 되돌리지 않는다. 소리내어 남긴다
+            logger.warning(f"node index update failed ({namespace}): {e}")
+            return 0
+
     def list_documents(self, namespace: str) -> Dict[str, Any]:
         """문서 목록 — 문서별 청크·근거 커버리지·노드 수.
 
@@ -5155,6 +5259,10 @@ class OntologyBuilderService:
                 namespace, node_id, limit=limit)
         result = self._graph_store(namespace).list_neighbors(
             namespace, node_id, limit=limit, evidence=True)
+        from ..core.review_store import get_review_store
+        reviews = get_review_store(namespace)
+        for node in result.get("nodes") or []:           # 사람이 확인한 노드인지 — 읽는 쪽이 구별하게
+            node["review"] = "confirmed" if reviews.is_confirmed(node.get("id")) else "unreviewed"
         return self._attach_link_evidence(namespace, result)
 
     def _attach_link_evidence(self, namespace: str,
@@ -5253,7 +5361,8 @@ class OntologyBuilderService:
             return 0
 
     def ingest_text(self, namespace: str, source: str, text: str,
-                    node_id: str = "", actor: str = "", index: bool = True) -> Dict[str, Any]:
+                    node_id: str = "", actor: str = "", index: bool = True,
+                    replace: bool = True, origin: str = "") -> Dict[str, Any]:
         """추출 없는 본문 저장 — 앱이 직접 쓴 문서(PRD·ADR·회의록)용 (2026-10-17).
 
         그런 문서는 이미 구조(노드)를 갖고 있어 LLM 개체 추출은 비용만 들고 그래프를
@@ -5262,7 +5371,9 @@ class OntologyBuilderService:
         - 청크는 원문 오프셋을 보존한다 (segment 의 불변식 — 인용의 전제)
         - node_id 가 있으면 청크를 그 노드의 근거로 잇는다. 없는 노드는 거부 —
           유령 근거를 만들지 않는다
-        - 같은 source 는 교체(delete_by_source). 버전마다 source 를 달리 주면 공존한다
+        - 같은 source 는 교체(delete_by_source). 버전마다 source 를 달리 주면 공존한다.
+          replace=False 면 이미 있는 source 를 거절한다(duplicate)
+        - origin 은 누가 쓴 글인지의 표시("ai") — 검색 결과의 meta 로 나간다
         - 색인은 refresh — 바뀐 청크만 임베딩한다. index=False 면 호출자가 sync_text_index 를 맡는다
           (임베딩은 수 초가 걸릴 수 있어 루프에서 하면 서버 전체가 멈춘다)
         """
@@ -5281,13 +5392,14 @@ class OntologyBuilderService:
             return {"error": "node_not_found", "detail": node_id}
 
         store = get_chunk_store(namespace)
+        if not replace and any(c.source == source for c in store.all()):
+            return {"error": "duplicate", "detail": f"source '{source}' already exists"}
         replaced = store.delete_by_source(source)
         # 버리지 않는다(drop_noise=False) — 본문은 청크를 이어 되읽는다. 버린 조각은 사라진 절이 된다
         # (2026-12-20: '·' 가 많은 요구사항 절이 목차로 읽혀 빠졌다)
         chunks = segment(text, mode="auto", source=source, drop_noise=False)
-        for chunk in chunks:
-            store.add(chunk, node_ids=[node_id] if node_id else (),
-                      meta={"ingest": "text"})
+        meta = {"ingest": "text", **({"origin": origin} if origin else {})}
+        chunk_ids = [store.add(chunk, node_ids=[node_id] if node_id else (), meta=dict(meta)) for chunk in chunks]
         store.save_to_disk()
 
         indexed = 0 if index else None
@@ -5303,6 +5415,7 @@ class OntologyBuilderService:
                    "chars": len(text)},
             actor=actor or "admin")
         return {"source": source, "node_id": node_id or None, "chunks": len(chunks),
+                "chunk_ids": chunk_ids,
                 "replaced": replaced, "indexed": indexed,
                 "sections": [c.section for c in chunks if getattr(c, "section", "")]}
 

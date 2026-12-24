@@ -42,6 +42,27 @@ pip install "logosai-ontology[server,embeddings]"
 `embeddings` installs sentence-transformers and PyTorch (about 1 GB in total) and downloads a model on first use.
 Without it the server still runs, but `search` and `retrieve` return nothing.
 
+## Connect an AI (MCP)
+
+```bash
+claude mcp add ontology -- logosai-ontology mcp
+```
+
+Other clients: `{"mcpServers": {"ontology": {"command": "logosai-ontology", "args": ["mcp"]}}}`
+
+Nothing else has to be started. The first tool call starts a server on this computer only (`127.0.0.1:9276`, data in
+`~/.logosai/ontology`). To use a server you already run, set `ONTOLOGY_URL=http://localhost:9274`.
+
+The AI can search, open the passage behind an answer, save a text, and propose nodes and relations. A proposal needs an
+exact quote from a stored passage and stays out of the graph until a person decides in a terminal:
+
+```bash
+logosai-ontology review battery        # shows each proposal with its quote: approve, reject or skip
+```
+
+There is no tool to approve. A rejected proposal is refused if the AI brings it back. The guide the AI reads is
+[`llms.txt`](llms.txt) (`logosai-ontology guide` prints it).
+
 ## Quick start
 
 No API key and no LLM call are needed for this part.

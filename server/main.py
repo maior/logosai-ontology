@@ -70,5 +70,5 @@ async def health(request: Request):
     아직 한 번도 시도되지 않은 구성 요소는 나오지 않는다(지연 로딩 — 모름 ≠ 정상)."""
     components = health_signals.snapshot()
     down = health_signals.degraded()
-    return {"status": "degraded" if down else "ok", "service": "ontology-builder",
+    return {"status": "degraded" if down else "ok", "service": "ontology-builder", "pid": os.getpid(),
             "port": (request.scope.get("server") or (None, None))[1], "degraded": down, "components": components}

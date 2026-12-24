@@ -1482,6 +1482,56 @@ async def compare_documents(
     return _unwrap_write((await _read(service.compare_documents, namespace, a, b)))
 
 
+class ProposeRequest(BaseModel):
+    """nodes: {type, name, chunk_id, quote, definition?} · relations: {subject, predicate, object, chunk_id, quote}"""
+    nodes: List[Dict[str, Any]] = Field(default_factory=list, max_length=100)
+    relations: List[Dict[str, Any]] = Field(default_factory=list, max_length=100)
+    actor: str = ""
+
+
+@router.post("/graphs/{namespace}/proposals")
+async def propose(
+    namespace: str,
+    request: ProposeRequest,
+    service: OntologyBuilderService = Depends(get_ontology_service),
+):
+    """노드·관계 제안 — 근거 인용 필수, 그래프를 바꾸지 않는다. 사람이 /proposals/decide 로 정한다."""
+    _guard_protected_write(namespace)
+    return _unwrap_write(service.propose(namespace, nodes=request.nodes, relations=request.relations,
+                                         actor=request.actor))
+
+
+@router.get("/graphs/{namespace}/proposals")
+async def list_proposals(
+    namespace: str,
+    service: OntologyBuilderService = Depends(get_ontology_service),
+):
+    """판정을 기다리는 제안 — 근거 문장과 함께."""
+    return _unwrap_write(await _read(service.list_proposals, namespace))
+
+
+class DecideRequest(BaseModel):
+    ids: List[str] = Field(min_length=1, max_length=500)
+    decision: str            # approve | reject
+    actor: str = ""          # 정한 사람 — 비면 400
+    reason: str = ""         # reject 에 필수
+
+
+@router.post("/graphs/{namespace}/proposals/decide")
+async def decide_proposals(
+    namespace: str,
+    request: DecideRequest,
+    service: OntologyBuilderService = Depends(get_ontology_service),
+):
+    """제안 승인·거절 — 사람의 이름이 필요하다. 거절된 것은 다시 제안되지 않는다."""
+    _guard_protected_write(namespace)
+    result = _unwrap_write(service.decide_proposals(namespace, request.ids, request.decision,
+                                                    actor=request.actor, reason=request.reason))
+    if result["nodes"]:
+        _READ_EXECUTOR.submit(service.index_nodes, namespace, result["nodes"])   # 임베딩은 모델 스레드에서
+    return result
+
+
 @router.get("/graphs/{namespace}/retrieve")
 async def retrieve(
     namespace: str,
@@ -1692,6 +1742,8 @@ class TextIngestRequest(BaseModel):
     text: str
     node_id: str = ""
     actor: str = ""
+    replace: bool = True     # False 면 이미 있는 source 를 409 로 거절한다
+    origin: str = ""         # 누가 쓴 글인가 — "ai" 면 검색 결과에 표시된다
 
 
 @router.post("/graphs/{namespace}/documents/text")
@@ -1704,7 +1756,8 @@ async def ingest_text(
     _guard_protected_write(namespace)
     result = _unwrap_write(service.ingest_text(
         namespace, request.source, request.text,
-        node_id=request.node_id, actor=request.actor, index=False))
+        node_id=request.node_id, actor=request.actor, index=False,
+        replace=request.replace, origin=request.origin))
     _sync_text_index_later(service, namespace)
     return {**result, "index": "queued"}
 

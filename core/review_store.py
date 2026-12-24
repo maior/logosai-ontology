@@ -111,6 +111,8 @@ class ReviewStore:
         # 파생). 탐지가 이 타입의 노드를 다시 후보로 올리면 큐가 영원히
         # 마르지 않는다 — 타입명 하드코딩 없이 로그에서 읽는다.
         self._structural_types: set = set()
+        # 제안 (2026-12-24) — 인공지능이 낸 노드·관계. 승인 전에는 그래프에 없고 여기에만 있다.
+        self._proposals: Dict[str, Dict[str, Any]] = {}
         # 관계판 묘비 (A1, 2026-08-03) — 기각된 관계 제안의 registry.
         # 실측: 백필 기각 10건 중 8건이 이전 라운드 기각 패턴의 재출현 —
         # 기각이 응답 JSON 으로만 반환되고 어디에도 남지 않았기 때문.
@@ -216,6 +218,11 @@ class ReviewStore:
             key = _relation_key(event.node_id, after.get("predicate"),
                                 after.get("target"))
             self._rejected_relations.pop(key, None)
+        elif event.action == "propose":
+            self._proposals[event.node_id] = {**(event.after or {}), "id": event.node_id,
+                                              "actor": event.actor, "at": event.at}
+        elif event.action in ("proposal_approve", "proposal_reject"):
+            self._proposals.pop(event.node_id, None)
         elif event.action == "coverage_reject":
             after = event.after or {}
             key = _gap_key(after.get("type"), after.get("name"))
@@ -309,6 +316,10 @@ class ReviewStore:
         return self._rejected_relations.get(
             _relation_key(subject, predicate, obj))
 
+    def pending_proposals(self) -> List[Dict[str, Any]]:
+        """사람의 판정을 기다리는 제안, 들어온 순서대로 (그래프에는 아직 없다)."""
+        return [dict(p) for p in self._proposals.values()]
+
     def rejected_relations(self) -> List[Dict[str, Any]]:
         """활성 관계 묘비 전량 (감사·보드용 사본)."""
         return [dict(v) for v in self._rejected_relations.values()]
@@ -394,6 +405,7 @@ class ReviewStore:
             self._structural_types.clear()
             self._rejected_relations.clear()
             self._rejected_gaps.clear()
+            self._proposals.clear()
             skipped = 0
             with open(load_path, "r", encoding="utf-8") as f:
                 for line in f:
