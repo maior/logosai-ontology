@@ -131,7 +131,7 @@ All but `google` also need `pip install "logosai-ontology[logosai]"`.
 - It follows `is_a` hierarchies (rollup) but is not an OWL DL reasoner; export Turtle to one if you need that.
 - Extraction quality depends on the model and the documents. That is why extracted nodes wait for review.
 - Some API messages and documents in `docs/` are in Korean.
-- Development status is beta. Interfaces can change between minor versions.
+- Interfaces can change between minor versions.
 
 ## Web console
 
