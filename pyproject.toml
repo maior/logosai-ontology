@@ -1,6 +1,6 @@
 [project]
 name = "logosai-ontology"
-version = "2.0.5"
+version = "2.0.6"
 description = "An ontology server that keeps the source passage behind what it knows: build, review and query knowledge graphs"
 readme = "README.md"
 license = {text = "MIT"}
