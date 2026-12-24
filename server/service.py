@@ -3606,9 +3606,17 @@ class OntologyBuilderService:
                     fn(store)
             elif graph_store.pg_backed(namespace) and pg.available():
                 store = graph_store.PostgresGraphStore(namespace, pg.get_schema())
-                with pg.shared():
-                    for fn in fns:
-                        fn(store)
+                try:
+                    with pg.batch():
+                        for fn in fns:
+                            fn(store)
+                except Exception as e:
+                    # 묶음은 전부 아니면 전무 — 한 행 때문에 나머지까지 잃지 않게 종전처럼 한 줄씩 다시 쓴다.
+                    # 쓰기 프리미티브는 전부 멱등이라 처음부터 다시 해도 같다.
+                    logger.warning(f"⚠️ PG 일괄 쓰기 실패({namespace}, {len(fns)}건) — 한 줄씩 다시 쓴다: {e}")
+                    with pg.shared():
+                        for fn in fns:
+                            fn(store)
             elif graph_store.pg_backed(namespace):     # 2026-11-25: 종전엔 아무 말 없이 빠졌다
                 logger.error(f"❌ PG 이중기록 건너뜀({namespace}, 액션 묶음 {len(fns)}건) — PG 접속 불가. "
                              "이 쓰기는 메모리(KG)에만 있고 PG 에서 읽는 요청은 못 본다")
@@ -5222,8 +5230,20 @@ class OntologyBuilderService:
             return {"node": {"id": node_id}}
         return {"node": self.get_node_detail(namespace, node_id)}
 
+    def sync_text_index(self, namespace: str) -> int:
+        """청크 색인을 저장소에 맞춘다 — 본문 저장·삭제 뒤 라우터가 모델 스레드에서 부른다.
+        차례가 오기 전에 지워진 네임스페이스는 건드리지 않는다(색인을 부르면 유령으로 되살아난다)."""
+        from ..core import chunk_index as _chunk_index
+        if not self._namespace_exists(namespace):
+            return 0
+        try:
+            return _chunk_index.get_chunk_index(namespace).sync()
+        except Exception as e:  # 색인은 파생 데이터 — 다음 검색이 다시 맞춘다. 소리내어 남긴다
+            logger.warning(f"text index sync failed ({namespace}): {e}")
+            return 0
+
     def ingest_text(self, namespace: str, source: str, text: str,
-                    node_id: str = "", actor: str = "") -> Dict[str, Any]:
+                    node_id: str = "", actor: str = "", index: bool = True) -> Dict[str, Any]:
         """추출 없는 본문 저장 — 앱이 직접 쓴 문서(PRD·ADR·회의록)용 (2026-10-17).
 
         그런 문서는 이미 구조(노드)를 갖고 있어 LLM 개체 추출은 비용만 들고 그래프를
@@ -5233,7 +5253,8 @@ class OntologyBuilderService:
         - node_id 가 있으면 청크를 그 노드의 근거로 잇는다. 없는 노드는 거부 —
           유령 근거를 만들지 않는다
         - 같은 source 는 교체(delete_by_source). 버전마다 source 를 달리 주면 공존한다
-        - 색인은 refresh — 바뀐 청크만 임베딩한다
+        - 색인은 refresh — 바뀐 청크만 임베딩한다. index=False 면 호출자가 sync_text_index 를 맡는다
+          (임베딩은 수 초가 걸릴 수 있어 루프에서 하면 서버 전체가 멈춘다)
         """
         from ..builder.segmenter import segment
         from ..core import chunk_index as _chunk_index
@@ -5259,11 +5280,12 @@ class OntologyBuilderService:
                       meta={"ingest": "text"})
         store.save_to_disk()
 
-        indexed = 0
-        try:
-            indexed = _chunk_index.get_chunk_index(namespace).refresh()
-        except Exception as e:  # 색인 실패가 저장을 되돌리지 않는다 — 소리내어 남긴다
-            logger.warning(f"text ingest: chunk index refresh failed ({namespace}): {e}")
+        indexed = 0 if index else None
+        if index:
+            try:
+                indexed = _chunk_index.get_chunk_index(namespace).refresh()
+            except Exception as e:  # 색인 실패가 저장을 되돌리지 않는다 — 소리내어 남긴다
+                logger.warning(f"text ingest: chunk index refresh failed ({namespace}): {e}")
 
         get_review_store(namespace).record(
             action="text_ingest", node_id=node_id or f"source:{source}",
@@ -5274,7 +5296,7 @@ class OntologyBuilderService:
                 "replaced": replaced, "indexed": indexed,
                 "sections": [c.section for c in chunks if getattr(c, "section", "")]}
 
-    def delete_text(self, namespace: str, source: str, actor: str = "") -> Dict[str, Any]:
+    def delete_text(self, namespace: str, source: str, actor: str = "", index: bool = True) -> Dict[str, Any]:
         """본문 삭제 — ingest_text 의 짝. 한 source 의 청크를 저장소와 색인에서 지운다.
 
         노드는 지우지 않는다(노드 삭제는 review/reject — 묘비·PG·색인). 이 경로가 없으면
@@ -5296,10 +5318,11 @@ class OntologyBuilderService:
             return {"source": source, "removed": 0}
         removed = store.delete_by_source(source)
         store.save_to_disk()
-        try:
-            _chunk_index.get_chunk_index(namespace).forget(victims)
-        except Exception as e:  # 색인은 파생 데이터 — 검색이 저장소에 없는 청크를 거른다
-            logger.warning(f"text delete: chunk index forget failed ({namespace}): {e}")
+        if index:
+            try:
+                _chunk_index.get_chunk_index(namespace).forget(victims)
+            except Exception as e:  # 색인은 파생 데이터 — 검색이 저장소에 없는 청크를 거른다
+                logger.warning(f"text delete: chunk index forget failed ({namespace}): {e}")
         get_review_store(namespace).record(
             action="text_delete", node_id=f"source:{source}",
             before={"source": source, "chunks": removed}, actor=actor or "admin")

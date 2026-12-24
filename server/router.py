@@ -68,6 +68,24 @@ async def _read(fn, *args, **kwargs):
     return await loop.run_in_executor(_READ_EXECUTOR, functools.partial(fn, *args, **kwargs))
 
 
+# ── 본문 색인 (2026-12-24) ───────────────────────────────────────────────
+# 본문 저장 뒤의 임베딩이 루프에서 돌아 서버 전체를 멈췄다(실측: 멈춘 시간의 52%). 모델을 쓰는 일이므로 위
+# 스레드로 보내고 기다리지 않는다 — 검색은 시작할 때 빠진 청크를 스스로 색인하므로 저장 직후 검색도 맞다.
+# 차례를 기다리는 동안 같은 네임스페이스의 저장이 더 와도 한 번이면 된다. 계약: tests/test_server_freeze.py
+_INDEX_QUEUED: set = set()
+
+
+def _sync_text_index_later(service, namespace: str) -> None:
+    if namespace in _INDEX_QUEUED:
+        return
+    _INDEX_QUEUED.add(namespace)
+
+    def work():
+        _INDEX_QUEUED.discard(namespace)          # 읽기 전에 지운다 — 이 뒤의 저장은 새로 줄을 선다
+        service.sync_text_index(namespace)
+    _READ_EXECUTOR.submit(work)
+
+
 # ── 그래프 읽기 차선 (2026-10-30) ─────────────────────────────────────────
 # 위 스레드 1개는 모델을 쓰는 검색까지 맡는다. 검색 한 번이 6~25초(모델이 스왑으로 밀려나
 # 매번 다시 읽힌다 — 실측)인 동안 모델과 무관한 그래프 읽기(/data)까지 줄을 서, LogosWorks
@@ -1663,9 +1681,11 @@ async def ingest_text(
 ):
     """추출 없는 본문 저장 — 청크 + 근거 링크만, LLM 0콜. 같은 source 는 교체."""
     _guard_protected_write(namespace)
-    return _unwrap_write(service.ingest_text(
+    result = _unwrap_write(service.ingest_text(
         namespace, request.source, request.text,
-        node_id=request.node_id, actor=request.actor))
+        node_id=request.node_id, actor=request.actor, index=False))
+    _sync_text_index_later(service, namespace)
+    return {**result, "index": "queued"}
 
 
 @router.delete("/graphs/{namespace}/documents/text")
@@ -1677,7 +1697,10 @@ async def delete_text(
 ):
     """본문 삭제 — ingest_text 의 짝. 한 source 의 청크를 저장소·색인에서 지운다. 노드는 그대로."""
     _guard_protected_write(namespace)
-    return _unwrap_write(service.delete_text(namespace, source, actor=actor))
+    result = _unwrap_write(service.delete_text(namespace, source, actor=actor, index=False))
+    if result.get("removed"):
+        _sync_text_index_later(service, namespace)
+    return result
 
 
 @router.post("/graphs/{namespace}/nodes")

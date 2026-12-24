@@ -124,6 +124,15 @@ class ChunkIndex:
             self.backend.save_to_disk()
         return gone
 
+    def sync(self) -> int:
+        """저장소와 맞춘다 — 사라진 청크를 내리고 빠진 청크를 색인한다. 몇 번을 불러도 같다."""
+        if not self._has_embedder():
+            return 0
+        with self._build_lock:
+            self.backend                      # 디스크 캐시를 먼저 올려야 _indexed 가 찬다
+            self.forget([cid for cid in list(self._indexed) if self.store.get(cid) is None])
+            return self.refresh()
+
     # ─── 검색 ────────────────────────────────────────────────────────
 
     def search(self, query: str, top_k: int = 5,

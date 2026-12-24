@@ -144,7 +144,7 @@ def test_pg_writes_are_batched_into_one_connection_per_action(api, monkeypatch):
     """실측(2026-10-17): 편집마다 PG 가용성 확인 + 연결을 따로 열어 237건 묶음이 73초 걸렸다."""
     import contextlib
     from ontology.core import graph_store, pg
-    calls = {"available": 0, "shared": 0, "ops": []}
+    calls = {"available": 0, "batch": 0, "ops": []}
 
     class FakeStore:
         def __init__(self, *a, **k):
@@ -160,18 +160,18 @@ def test_pg_writes_are_batched_into_one_connection_per_action(api, monkeypatch):
             return lambda *a, **k: None
 
     @contextlib.contextmanager
-    def shared():
-        calls["shared"] += 1
+    def batch():
+        calls["batch"] += 1
         yield
 
     monkeypatch.setattr(graph_store, "pg_backed", lambda ns: True)
     monkeypatch.setattr(graph_store, "aicoach_source", lambda ns: None)
     monkeypatch.setattr(graph_store, "PostgresGraphStore", FakeStore)
     monkeypatch.setattr(pg, "available", lambda: calls.__setitem__("available", calls["available"] + 1) or True)
-    monkeypatch.setattr(pg, "shared", shared)
+    monkeypatch.setattr(pg, "batch", batch)
     r = api.post(api.g("/actions/open_debate/apply"), json={"params": PARAMS, "edits": GOOD, "actor": "role:pm"})
     assert r.status_code == 200, r.text
-    assert calls["available"] == 1 and calls["shared"] == 1
+    assert calls["available"] == 1 and calls["batch"] == 1
     assert ("node", "Debate:MTG-1") in calls["ops"] and len([o for o in calls["ops"] if o[0] == "edge"]) == 2
 
 

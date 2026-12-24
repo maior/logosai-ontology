@@ -124,6 +124,36 @@ def shared() -> Iterator[Any]:
             _SHARED_CONN.reset(token)
 
 
+class _OneCommit:
+    """묶음 동안의 연결 — 행마다 부르는 commit() 을 미룬다. 진짜 커밋은 batch() 가 끝에서 한 번 한다."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def commit(self) -> None:
+        pass
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+@contextmanager
+def batch() -> Iterator[Any]:
+    """shared() + 파이프라인 + 커밋 한 번 — 쓰기 묶음 전용 (2026-12-24).
+
+    shared() 도 행마다 왕복 두 번(실행·커밋)이라 원격 PG(왕복 7ms)에서 액션 하나가 4.5~27초 루프를 잡았다.
+    전부 아니면 전무다: 한 행이라도 거절되면 예외이고 아무것도 남지 않는다. 읽기 결과에 기대는 일은 넣지 않는다.
+    """
+    with connect() as conn:
+        token = _SHARED_CONN.set(_OneCommit(conn))
+        try:
+            with conn.pipeline():
+                yield conn
+        finally:
+            _SHARED_CONN.reset(token)
+        conn.commit()
+
+
 @contextmanager
 def connect() -> Iterator[Any]:
     """psycopg 연결 컨텍스트. DSN 미설정/psycopg 부재/접속 실패 시 예외.
