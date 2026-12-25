@@ -14,6 +14,7 @@ Environment:
   ONTOLOGY_URL         use this existing server (never started for you)
   ONTOLOGY_PORT        otherwise: port of your own local server, started when needed (default 9276)
   ONTOLOGY_DATA_DIR    where that local server keeps its data (default ~/.logosai/ontology)
+  ONTOLOGY_EMBEDDING_MODEL  search model: multilingual (default for a new folder), english, korean, or a model name
   ONTOLOGY_PROJECTS    comma-separated projects this connection may touch (default: all)
   ONTOLOGY_READ_ONLY   1 = no saving, no proposing
 """
@@ -32,6 +33,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote, urlencode
+
+from ..embedding_models import FALLBACK, NEW_FOLDER, full_name
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 PREFIX = "/api/v1/ontology"
@@ -86,9 +89,32 @@ def server_command() -> List[str]:
             "--port", str(local_port()), "--timeout-graceful-shutdown", "10"]
 
 
+def check_installed(search: bool = False) -> None:
+    needed = ["fastapi", "uvicorn"] + (["sentence_transformers"] if search else [])
+    if not all(importlib.util.find_spec(name) for name in needed):
+        raise ApiError(f"the ontology server is not fully installed. Run: {INSTALL}")
+
+
+def embedding_model() -> str:
+    """The search model of our own data folder. A choice is remembered there, because an MCP client
+    starts us later without the variable. A folder filled before 2.1 keeps the model it was made with."""
+    folder = data_dir()
+    note = folder / "embedding_model.txt"
+    chosen = full_name(os.environ.get("ONTOLOGY_EMBEDDING_MODEL", ""))
+    remembered = note.read_text(encoding="utf-8").strip() if note.exists() else ""
+    if not chosen and not remembered:
+        filled = any(any(folder.glob(p)) for p in ("kg_*.json", "chunks_*.jsonl", "ontology.sqlite3"))
+        chosen = FALLBACK if filled else NEW_FOLDER
+    if chosen and chosen != remembered:
+        folder.mkdir(parents=True, exist_ok=True)
+        note.write_text(chosen + "\n", encoding="utf-8")
+    return chosen or remembered
+
+
 def server_env() -> Dict[str, str]:
     root = str(Path(__file__).resolve().parents[2])
-    env = {**os.environ, "ONTOLOGY_DATA_DIR": str(data_dir())}
+    env = {**os.environ, "ONTOLOGY_DATA_DIR": str(data_dir()),
+           "ONTOLOGY_EMBEDDING_MODEL": embedding_model()}
     if importlib.util.find_spec("ontology") and "site-packages" not in root:      # 소스에서 바로 쓸 때
         env["PYTHONPATH"] = os.pathsep.join(p for p in (root, env.get("PYTHONPATH", "")) if p)
     return env
@@ -99,8 +125,7 @@ def ensure_local_server() -> str:
     port = local_port()
     if answering(port):
         return f"http://127.0.0.1:{port}"
-    if not (importlib.util.find_spec("fastapi") and importlib.util.find_spec("uvicorn")):
-        raise ApiError(f"the ontology server is not installed. Run: {INSTALL}")
+    check_installed()
     folder = data_dir()
     folder.mkdir(parents=True, exist_ok=True)
     log = folder / "server.log"
@@ -412,10 +437,13 @@ WHY = {
 }
 
 
-def proposal_line(item: Dict[str, Any]) -> str:
-    label = item["node_id"] if item["kind"] == "node" else \
+def proposal_label(item: Dict[str, Any]) -> str:
+    return item["node_id"] if item["kind"] == "node" else \
         f"{item['subject']} -{item['predicate']}-> {item['object']}"
-    lines = [f"{item['id']}  {label}", f"    \"{_cut(item['quote'], 400)}\" ({item['source']})"]
+
+
+def proposal_line(item: Dict[str, Any]) -> str:
+    lines = [f"{item['id']}  {proposal_label(item)}", f"    \"{_cut(item['quote'], 400)}\" ({item['source']})"]
     if item.get("definition"):
         lines.append(f"    definition written by the AI: {_cut(item['definition'], 300)}")
     if item.get("similar_to"):

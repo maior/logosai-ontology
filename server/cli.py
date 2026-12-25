@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 COMMANDS = {
+    "demo": "see it work once with made-up documents (no API key)",
     "mcp": "connect an AI client (MCP over stdio)",
     "review": "decide on proposals: logosai-ontology review <project> [--by NAME]",
     "serve": "run your own local server in this terminal",
@@ -37,10 +38,16 @@ def main(argv: Optional[List[str]] = None, out=None, ask: Optional[Callable[[str
         if command == "guide":
             print(guide_text().strip(), file=out)
             return 0
+        if command == "demo":
+            from . import demo
+            return demo.run(out)
         if command == "serve":
+            mcp.check_installed()
             mcp.data_dir().mkdir(parents=True, exist_ok=True)
             os.environ.update(mcp.server_env())
             cmd = mcp.server_command()
+            print(f"API:    http://127.0.0.1:{mcp.local_port()}{mcp.PREFIX}   (all endpoints: /docs)\n"
+                  f"data:   {mcp.data_dir()}\nsearch: {os.environ['ONTOLOGY_EMBEDDING_MODEL']}", file=sys.stderr, flush=True)
             os.execv(cmd[0], cmd)
         if command == "stop":
             print(mcp.stop_local_server(), file=out)

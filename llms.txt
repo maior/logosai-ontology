@@ -8,6 +8,7 @@ from. You (an AI) search, quote and propose. A person decides what becomes confi
     pip install "logosai-ontology[server,embeddings]"
 
 The embeddings part is about 1 GB with PyTorch, and the first search downloads a model. No API key is needed and no LLM is called.
+`logosai-ontology demo` shows everything once with made-up documents and leaves nothing behind.
 
 Claude Code:
 
@@ -27,7 +28,7 @@ Nothing else has to be started. The first tool call starts a server on 127.0.0.1
 | ONTOLOGY_PORT, ONTOLOGY_DATA_DIR | Port and data folder of your own local server |
 | ONTOLOGY_PROJECTS | Comma-separated projects this connection may touch |
 | ONTOLOGY_READ_ONLY | 1 removes the tools that save and propose |
-| ONTOLOGY_EMBEDDING_MODEL | Search model. The default is Korean; pick another for other languages, before the first start |
+| ONTOLOGY_EMBEDDING_MODEL | Search model: multilingual (default for a new folder), english (smaller), korean, or a model name. Remembered in the data folder |
 
 <!-- working -->
 ## How to work with it

@@ -10,6 +10,11 @@ Load documents or records, turn them into typed nodes and relations, let a perso
 extracted, and ask questions that come back with the passage they rest on. It runs as one local process
 and needs no external database.
 
+```bash
+pip install "logosai-ontology[server,embeddings]"     # Python 3.11+, about 1 GB with PyTorch
+logosai-ontology demo                                 # documents, a proposal, an approval, three questions. No API key
+```
+
 - **Evidence.** Text is stored as passages linked to nodes. Search results say which passage matched and through which node.
 - **Review.** Nodes an LLM extracts wait in a review queue. Rejected nodes leave a tombstone, so loading the same document again does not bring them back.
 - **LLM only where you ask for it.** Records, hand-made nodes and plain text go in without any model call. Extraction from documents uses the provider you choose, including an OpenAI-compatible server on your own network.
@@ -36,11 +41,28 @@ Checked against each project's public README on 2026-12-23. If something is out 
 ## Install
 
 ```bash
+python3 -m venv .venv && source .venv/bin/activate    # recommended
 pip install "logosai-ontology[server,embeddings]"
+logosai-ontology demo
 ```
 
-`embeddings` installs sentence-transformers and PyTorch (about 1 GB in total) and downloads a model on first use.
+`embeddings` installs sentence-transformers and PyTorch (about 1 GB in total) and downloads a search model on first use.
 Without it the server still runs, but `search` and `retrieve` return nothing.
+
+### Search model
+
+Pick one with `ONTOLOGY_EMBEDDING_MODEL`. `logosai-ontology serve` and `mcp` remember the choice in the data folder.
+
+| Name | Download | Right document first: English | Korean | Model |
+|---|---|---|---|---|
+| `multilingual` (default for a new folder) | 470 MB | 88.5% | 35% | `intfloat/multilingual-e5-small` |
+| `english` | 90 MB | 87.5% | 0% | `sentence-transformers/all-MiniLM-L6-v2` |
+| `korean` | 450 MB | 36.5% | 50% | `jhgan/ko-sroberta-nli` |
+
+Any other sentence-transformers model name works too. A data folder made before 2.1 keeps the Korean model it was made
+with. Changing the model rebuilds the search index the next time you search.
+Measured on 2026-12-26 by passage search alone, without a graph: 200 English questions (MuSiQue) over 1,000 passages, and
+40 Korean questions over 92 passages of an insurance contract. These are small samples.
 
 ## Connect an AI (MCP)
 
@@ -68,14 +90,13 @@ There is no tool to approve. A rejected proposal is refused if the AI brings it 
 No API key and no LLM call are needed for this part.
 
 ```bash
-export ONTOLOGY_DATA_DIR=~/ontology-data      # where graphs are kept
-python -m uvicorn ontology.server.main:app --port 9274
+logosai-ontology serve        # http://127.0.0.1:9276, data in ~/.logosai/ontology
 ```
 
 In another terminal, create a project with two nodes and a relation:
 
 ```bash
-API=http://localhost:9274/api/v1/ontology
+API=http://localhost:9276/api/v1/ontology
 JSON='Content-Type: application/json'
 
 curl -H "$JSON" $API/admin/projects -d '{"name": "demo"}'
@@ -115,7 +136,7 @@ curl -G $API/graphs/demo/node/chunks --data-urlencode 'node_id=Material:Sulfide 
 curl $API/graphs/demo/export
 ```
 
-All endpoints are listed at `http://localhost:9274/docs`.
+All endpoints are listed at `http://localhost:9276/docs`.
 
 ## Build a graph from documents (uses an LLM)
 
@@ -138,13 +159,24 @@ All but `google` also need `pip install "logosai-ontology[logosai]"`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ONTOLOGY_DATA_DIR` | inside the installed package | Where graphs, passages and datasets are kept. Set it: a reinstall can remove the default folder |
+| `ONTOLOGY_DATA_DIR` | `~/.logosai/ontology` | Where graphs, passages and datasets are kept |
+| `ONTOLOGY_PORT` | `9276` | Port of `serve` and of the server that `mcp` starts |
 | `ONTOLOGY_GRAPH_BACKEND` | `memory` | `memory` keeps JSON files; `sqlite` keeps one durable file |
 | `ONTOLOGY_SQLITE_PATH` | in the data folder | Location of the SQLite file |
-| `ONTOLOGY_EMBEDDING_MODEL` | `jhgan/ko-sroberta-nli` | Embedding model. The default is a Korean model; choose another for other languages |
+| `ONTOLOGY_EMBEDDING_MODEL` | `multilingual` for a new folder | `multilingual`, `english`, `korean`, or a model name. See [Search model](#search-model) |
 | `ONTOLOGY_PG_DSN`, `ONTOLOGY_PG_NAMESPACES` | unset | PostgreSQL storage for the listed namespaces (`postgres` extra) |
 
+These defaults belong to the `logosai-ontology` command. If you start `uvicorn ontology.server.main:app` yourself, set
+`ONTOLOGY_DATA_DIR` (its default is inside the installed package, which a reinstall can remove) and
+`ONTOLOGY_EMBEDDING_MODEL` (its default is the Korean model).
+
 `python -m ontology.scripts.migrate_to_sqlite --from json --all` moves existing JSON graphs to SQLite. It can be run again safely.
+
+## How search uses the graph
+
+A question finds passages by meaning, and also finds nodes; the passages linked to those nodes get a second vote. While half
+or fewer of the passages are linked to a node, unlinked passages are not held back for having no vote. Before 2.1 they were:
+with 20% of the passages linked, the right document came first for 39% of 150 English questions; it is now 95%.
 
 ## Limits
 
@@ -160,8 +192,10 @@ A Next.js console (graph explorer, review queue, search experiments) is in [`fro
 pip package:
 
 ```bash
+ONTOLOGY_PORT=9274 logosai-ontology serve      # the console looks for the server on this port
+
 git clone https://github.com/maior/logosai-ontology && cd logosai-ontology/frontend
-npm install && npm run dev      # http://localhost:9275
+npm install && npm run dev                     # http://localhost:9275
 ```
 
 ## Agent routing

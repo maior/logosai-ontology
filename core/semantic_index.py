@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 from loguru import logger
 
+from ..embedding_models import FALLBACK, full_name
 from .vector_backend import VectorBackend
 
 # NOT the ml/config.py model (paraphrase-multilingual-MiniLM-L12-v2): that
@@ -107,8 +108,7 @@ from .vector_backend import VectorBackend
 #   ONTOLOGY_EMBEDDING_MODEL=BAAI/bge-m3   (ml/config 가 이 값을 따라간다)
 # 접두사 지원은 만들지 않았다 — bge-m3 도 ko-sroberta 도 접두사가 없어서 최적
 # 조합에 한 번도 등장하지 않는다(YAGNI). e5 계열을 쓸 근거가 생기면 그때 만든다.
-DEFAULT_EMBEDDING_MODEL = os.environ.get(
-    "ONTOLOGY_EMBEDDING_MODEL", "jhgan/ko-sroberta-nli")
+DEFAULT_EMBEDDING_MODEL = full_name(os.environ.get("ONTOLOGY_EMBEDDING_MODEL", "")) or FALLBACK
 
 # Node types indexed by default — the "semantic surface" of the graph
 DEFAULT_NODE_TYPES = ("agent", "capability", "tag", "query_category")
@@ -119,14 +119,14 @@ EmbedFn = Callable[[List[str]], np.ndarray]
 # 청크 채널 임베더 — **노드와 다른 모델이 이긴다** (46 케이스 실측, 위 표 참고).
 # 모든 검색 특화 모델이 노드에서 이기고 청크에서 진다. 미설정이면 노드 모델과
 # 같으므로 종전 동작과 완전히 같다.
-DEFAULT_CHUNK_EMBEDDING_MODEL = os.environ.get(
-    "ONTOLOGY_CHUNK_EMBEDDING_MODEL", "").strip() or DEFAULT_EMBEDDING_MODEL
+DEFAULT_CHUNK_EMBEDDING_MODEL = full_name(
+    os.environ.get("ONTOLOGY_CHUNK_EMBEDDING_MODEL", "")) or DEFAULT_EMBEDDING_MODEL
 
 
 def resolve_node_model() -> str:
     """노드 채널 모델. env 를 **매번 읽는다** — 모듈 상수는 import 시점에
     고정되므로 테스트·런타임 변경이 반영되지 않는다."""
-    return (os.environ.get("ONTOLOGY_EMBEDDING_MODEL", "").strip()
+    return (full_name(os.environ.get("ONTOLOGY_EMBEDDING_MODEL", ""))
             or DEFAULT_EMBEDDING_MODEL)
 
 
@@ -162,7 +162,7 @@ def resolve_embedding_dim(model_id: Optional[str] = None) -> int:
 def resolve_chunk_model() -> str:
     """청크 채널 모델. 미설정·공백이면 노드 모델을 쓴다 —
     빈 문자열을 모델명으로 넘기면 로드가 조용히 실패해 검색이 통째로 죽는다."""
-    return (os.environ.get("ONTOLOGY_CHUNK_EMBEDDING_MODEL", "").strip()
+    return (full_name(os.environ.get("ONTOLOGY_CHUNK_EMBEDDING_MODEL", ""))
             or resolve_node_model())
 
 

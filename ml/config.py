@@ -22,9 +22,10 @@ def _resolve_embedding_model() -> str:
     깨지고, 차원이 어긋나 정책망 입력층에서 크래시한다. ML 전용 오버라이드는
     롤백 경로로 남기되(우선순위 유지) 없으면 온톨로지 설정을 따른다.
     """
-    return (os.environ.get("ONTOLOGY_ML_EMBEDDING_MODEL", "").strip()
-            or os.environ.get("ONTOLOGY_EMBEDDING_MODEL", "").strip()
-            or "jhgan/ko-sroberta-nli")
+    from ..embedding_models import FALLBACK, full_name
+    return (full_name(os.environ.get("ONTOLOGY_ML_EMBEDDING_MODEL", ""))
+            or full_name(os.environ.get("ONTOLOGY_EMBEDDING_MODEL", ""))
+            or FALLBACK)
 
 
 def _resolve_query_dim() -> int:

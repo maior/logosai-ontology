@@ -311,6 +311,30 @@ class GraphConditionedRetriever:
                 self._index = get_chunk_index(self.namespace)
         return self._index
 
+    def _linked(self, stored) -> bool:
+        return any(n in self.kg.graph for n in (getattr(stored, "node_ids", None) or []))
+
+    def sparse(self) -> bool:
+        """문단의 절반 이하만 노드에 이어진 그래프인가.
+
+        이어지지 않은 문단은 그래프 채널의 표를 받을 길이 없는데, 그 채널은 무관해도 가장 가까운
+        노드를 고른다 — 그래서 이어진 몇 문단이 모든 질문의 1위가 됐다. 이때는 확장어를 질문에 섞지
+        않고, 이어지지 않은 문단에는 문단 채널의 표를 한 번 더 준다(없는 표를 반대표로 세지 않는다).
+
+        hit@1 (2026-12-26, 영어 150문항·e5-small / 한국어 40문항·ko-sroberta):
+            연결 비율    문단만          종전            이 방식
+            5%          0.960 / 0.500   0.247 / 0.150   0.953 / 0.475
+            20%         0.960 / 0.500   0.393 / 0.175   0.953 / 0.500
+            50%         0.960 / 0.500   0.553 / 0.375   0.933 / 0.550
+            80%         0.960 / 0.500   0.753 / 0.600   0.920 / 0.600
+        80% 에서는 다른 지표(근거를 모두 찾은 비율)와 모델에 따라 나빠지는 것이 있어 절반까지만 쓴다.
+        """
+        from .graph_store import aicoach_source
+        if aicoach_source(self.namespace):
+            return False                       # 문단의 진실이 바깥 색인이라 로컬 연결 비율을 잴 수 없다
+        chunks = self.store.all()
+        return 2 * sum(self._linked(c) for c in chunks) <= len(chunks)
+
     # ─── 확장 ────────────────────────────────────────────────────────
 
     @staticmethod
@@ -469,7 +493,7 @@ class GraphConditionedRetriever:
                 # 확산은 노드 후보로만 기여한다(꼬리에 추가 → 순수 더하기).
 
         expansion.terms = terms[:max_terms]
-        if expansion.terms:
+        if expansion.terms and not self.sparse():
             expansion.expanded_query = f"{query} {' '.join(expansion.terms)}"
         return expansion
 
@@ -629,8 +653,11 @@ class GraphConditionedRetriever:
             if via and via not in hit.matched_via:
                 hit.matched_via.append(via)
 
+        sparse = self.sparse()
+        passage_score = {stored.chunk_id: score for stored, score in chunk_hits}
         for rank, (stored, score) in enumerate(chunk_hits, start=1):
-            contribute(stored, rank, "chunk", evidence=score)
+            contribute(stored, rank, "chunk", evidence=score,
+                       weight=2.0 if sparse and not self._linked(stored) else 1.0)
 
         seen_chunk_ids: set = set()
         rank = 0
@@ -675,7 +702,8 @@ class GraphConditionedRetriever:
         # 애초에 두 채널이 서로 반대로 말하고 있다는 뜻이고, 그런 질의는 골든셋
         # 없이 옳게 가를 방법이 없다.
         results = sorted(fused.values(),
-                         key=lambda h: (h.score, h.best_evidence), reverse=True)
+                         key=lambda h: (h.score, passage_score.get(h.chunk.chunk_id, 0.0) if sparse
+                                        else h.best_evidence), reverse=True)
         for hit in results:
             hit.score = round(hit.score, 6)
             hit.best_evidence = round(hit.best_evidence, 6)
